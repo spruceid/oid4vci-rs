@@ -59,6 +59,11 @@ pub trait Oid4vciAuthorizationRequest<'a>: Sized {
             None => self,
         }
     }
+
+    /// Sets the `resource` parameter to the given value, if any.
+    ///
+    /// See: <https://www.rfc-editor.org/rfc/rfc8707.html#section-2>
+    fn set_resource_option(self, value: Option<&'a str>) -> Self;
 }
 
 impl<'a> Oid4vciAuthorizationRequest<'a> for oauth2::AuthorizationRequest<'a> {
@@ -81,5 +86,12 @@ impl<'a> Oid4vciAuthorizationRequest<'a> for oauth2::AuthorizationRequest<'a> {
 
     fn set_issuer_state(self, value: &'a str) -> Self {
         self.add_extra_param("issuer_state", value)
+    }
+
+    fn set_resource_option(self, value: Option<&'a str>) -> Self {
+        match value {
+            Some(value) => self.add_extra_param("resource", value),
+            None => self,
+        }
     }
 }

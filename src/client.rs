@@ -16,6 +16,7 @@ use crate::{
             CredentialAuthorizationDetailsRequest, CredentialAuthorizationParams,
             TokenRequestAuthorizationDetails,
         },
+        callback::{check_authorization_response, check_endpoint_origins},
         pre_authorized_code::PreAuthorizedCodeClient,
         pushed_authorization::OAuth2PushAuthorizationClient,
         request::Oid4vciAuthorizationRequest,
@@ -56,6 +57,20 @@ pub trait Oid4vciClient: Clone {
 
     /// Returns the OAuth2 client identifier.
     fn client_id(&self) -> &ClientId;
+
+    /// Whether an authorization response without `iss` (RFC 9207) is refused
+    /// even when the authorization server metadata does not set
+    /// `authorization_response_iss_parameter_supported`.
+    ///
+    /// Defaults to `true`. Without `iss`, a client can't tell which
+    /// authorization server issued a code: metadata from a malicious credential
+    /// issuer can forward the user to an honest authorization server that
+    /// doesn't send `iss`, and receive that server's code and PKCE verifier at
+    /// its own token endpoint (RFC 9700 §4.4). Return `false` only for
+    /// authorization servers you trust that don't implement RFC 9207.
+    fn require_authorization_response_iss(&self) -> bool {
+        true
+    }
 
     /// Configures the credentials requested for issuance in an Authorization
     /// Request.
@@ -188,6 +203,8 @@ pub trait Oid4vciClient: Clone {
                 )
                 .await?;
 
+                check_authorization_code_endpoints(&authorization_server_metadata)?;
+
                 let issuer_state = grant.issuer_state.clone();
 
                 Ok(CredentialTokenState::RequiresAuthorizationCode(
@@ -274,6 +291,8 @@ pub trait Oid4vciClient: Clone {
 
                 let authorization_server_metadata =
                     AuthorizationServerMetadata::discover(http_client, authorization_server_url)?;
+
+                check_authorization_code_endpoints(&authorization_server_metadata)?;
 
                 let issuer_state = grant.issuer_state.clone();
 
@@ -754,12 +773,28 @@ pub struct AuthorizationCodeRequired<C: Oid4vciClient = SimpleOid4vciClient> {
 }
 
 impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
+    /// The `resource` (RFC 8707) to request the access token for.
+    ///
+    /// When the authorization server is not the credential issuer itself, the
+    /// token is requested for the credential issuer identifier (OID4VCI
+    /// §5.1.2), so that an authorization server that supports resource
+    /// indicators refuses, or audience-restricts, a token for a credential
+    /// issuer it does not serve.
+    fn resource(&self) -> Option<String> {
+        let credential_issuer = &self.credential_offer.params.credential_issuer;
+        (self.authorization_server_metadata.issuer.as_str() != credential_issuer.as_str())
+            .then(|| credential_issuer.to_string())
+    }
+
     pub async fn proceed_async<'c>(
         self,
         http_client: &'c impl AsyncHttpClient<'c>,
         redirect_url: RedirectUrl,
     ) -> Result<WaitingForAuthorizationCode<C>, ClientError> {
         let (pkce_code_challenge, pkce_code_verifier) = PkceCodeChallenge::new_random_sha256();
+        let resource = self.resource();
+        let iss_required = self.client.require_authorization_response_iss()
+            || iss_parameter_supported(&self.authorization_server_metadata);
 
         let mut configuration = self.client.configure_authorization_request(
             &self.credential_offer,
@@ -791,6 +826,7 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
                     .add_scopes(configuration.scopes.iter().cloned())
                     .set_authorization_details(configuration.authorization_details)
                     .set_issuer_state_option(self.issuer_state.as_deref())
+                    .set_resource_option(resource.as_deref())
                     .set_pkce_challenge(pkce_code_challenge)
                     .request_async(http_client)
                     .await?
@@ -800,6 +836,7 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
                 .add_scopes(configuration.scopes.iter().cloned())
                 .set_authorization_details(configuration.authorization_details)
                 .set_issuer_state_option(self.issuer_state.as_deref())
+                .set_resource_option(resource.as_deref())
                 .set_pkce_challenge(pkce_code_challenge)
                 .url(),
         };
@@ -812,6 +849,9 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
             pkce_code_verifier,
             redirect_url,
             state,
+            iss_required,
+            authorization_server_issuer: self.authorization_server_metadata.issuer,
+            resource,
         })
     }
 
@@ -821,6 +861,9 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
         redirect_url: RedirectUrl,
     ) -> Result<WaitingForAuthorizationCode<C>, ClientError> {
         let (pkce_code_challenge, pkce_code_verifier) = PkceCodeChallenge::new_random_sha256();
+        let resource = self.resource();
+        let iss_required = self.client.require_authorization_response_iss()
+            || iss_parameter_supported(&self.authorization_server_metadata);
 
         let mut configuration = self.client.configure_authorization_request(
             &self.credential_offer,
@@ -851,6 +894,7 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
                 .add_scopes(configuration.scopes.iter().cloned())
                 .set_authorization_details(configuration.authorization_details)
                 .set_issuer_state_option(self.issuer_state.as_deref())
+                .set_resource_option(resource.as_deref())
                 .set_pkce_challenge(pkce_code_challenge)
                 .request(http_client)?,
             None => oauth2_client
@@ -858,6 +902,7 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
                 .add_scopes(configuration.scopes.iter().cloned())
                 .set_authorization_details(configuration.authorization_details)
                 .set_issuer_state_option(self.issuer_state.as_deref())
+                .set_resource_option(resource.as_deref())
                 .set_pkce_challenge(pkce_code_challenge)
                 .url(),
         };
@@ -870,6 +915,9 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
             pkce_code_verifier,
             redirect_url,
             state,
+            iss_required,
+            authorization_server_issuer: self.authorization_server_metadata.issuer,
+            resource,
         })
     }
 }
@@ -886,6 +934,9 @@ pub struct WaitingForAuthorizationCode<C: Oid4vciClient = SimpleOid4vciClient> {
     pkce_code_verifier: PkceCodeVerifier,
     redirect_url: Url,
     state: CsrfToken,
+    authorization_server_issuer: UriBuf,
+    iss_required: bool,
+    resource: Option<String>,
 }
 
 impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
@@ -897,14 +948,42 @@ impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
         &self.state
     }
 
+    /// Checks the authorization response and returns its authorization code.
+    ///
+    /// `callback_url` is the full URL the authorization server redirected the
+    /// user agent to. See [`Self::proceed_async`] for the checks.
+    pub fn authorization_code(&self, callback_url: &Url) -> Result<AuthorizationCode, ClientError> {
+        check_authorization_response(
+            callback_url,
+            self.state.secret(),
+            self.authorization_server_issuer.as_str(),
+            self.iss_required,
+        )
+        .map(AuthorizationCode::new)
+    }
+
+    /// Completes the authorization code flow from the authorization response.
+    ///
+    /// `callback_url` is the full URL the authorization server redirected the
+    /// user agent to, query included. Before any request is sent, the
+    /// response is refused when:
+    /// - `state` is missing or differs from [`Self::state`];
+    /// - `iss` (RFC 9207) differs from the authorization server's `issuer`,
+    ///   or is missing (see
+    ///   [`Oid4vciClient::require_authorization_response_iss`]);
+    /// - it is an error response, or has no `code`.
+    ///
+    /// Then exchanges the code at the token endpoint.
     pub async fn proceed_async<H>(
         self,
         http_client: &H,
-        authorization_code: AuthorizationCode,
+        callback_url: &Url,
     ) -> Result<CredentialToken<C::Profile>, ClientError>
     where
         H: for<'c> AsyncHttpClient<'c>,
     {
+        let authorization_code = self.authorization_code(callback_url)?;
+
         let mut authorization_details = self
             .client
             .configure_token_request(&self.credential_offer)?;
@@ -914,11 +993,16 @@ impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
             &mut authorization_details,
         );
 
-        let response = self
+        let mut request = self
             .oauth2_client
             .exchange_code(authorization_code)
             .set_authorization_details(&authorization_details)
-            .set_pkce_verifier(self.pkce_code_verifier)
+            .set_pkce_verifier(self.pkce_code_verifier);
+        if let Some(resource) = &self.resource {
+            request = request.add_extra_param("resource", resource);
+        }
+
+        let response = request
             .request_async(http_client)
             .await
             .map_err(|_| ClientError::Authorization)?;
@@ -930,14 +1014,19 @@ impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
         })
     }
 
+    /// Completes the authorization code flow from the authorization response.
+    ///
+    /// See [`Self::proceed_async`].
     pub fn proceed<H>(
         self,
         http_client: &H,
-        authorization_code: AuthorizationCode,
+        callback_url: &Url,
     ) -> Result<CredentialToken<C::Profile>, ClientError>
     where
         H: SyncHttpClient,
     {
+        let authorization_code = self.authorization_code(callback_url)?;
+
         let mut authorization_details = self
             .client
             .configure_token_request(&self.credential_offer)?;
@@ -947,11 +1036,16 @@ impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
             &mut authorization_details,
         );
 
-        let response = self
+        let mut request = self
             .oauth2_client
             .exchange_code(authorization_code)
             .set_authorization_details(&authorization_details)
-            .set_pkce_verifier(self.pkce_code_verifier)
+            .set_pkce_verifier(self.pkce_code_verifier);
+        if let Some(resource) = &self.resource {
+            request = request.add_extra_param("resource", resource);
+        }
+
+        let response = request
             .request(http_client)
             .map_err(|_| ClientError::Authorization)?;
 
@@ -961,6 +1055,38 @@ impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
             response,
         })
     }
+}
+
+/// Checks the authorization server endpoints used by the authorization code
+/// flow: the authorization, token and pushed authorization request endpoints
+/// must be on the origin of the authorization server's `issuer`.
+fn check_authorization_code_endpoints(
+    metadata: &AuthorizationServerMetadata,
+) -> Result<(), ClientError> {
+    check_endpoint_origins(
+        metadata.issuer.as_str(),
+        metadata
+            .authorization_endpoint
+            .iter()
+            .map(|u| u.as_str())
+            .chain([metadata.token_endpoint.as_str()])
+            .chain(
+                metadata
+                    .pushed_authorization_request_endpoint
+                    .iter()
+                    .map(|u| u.as_str()),
+            ),
+    )
+}
+
+/// Whether the authorization server metadata sets
+/// `authorization_response_iss_parameter_supported` (RFC 9207 §3).
+fn iss_parameter_supported(metadata: &AuthorizationServerMetadata) -> bool {
+    metadata
+        .additional_fields()
+        .get("authorization_response_iss_parameter_supported")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 /// Client error.
@@ -992,6 +1118,37 @@ pub enum ClientError {
 
     #[error("authorization failed")]
     Authorization,
+
+    /// The authorization response `state` is missing or does not match the
+    /// authorization request.
+    #[error("authorization response state mismatch")]
+    StateMismatch,
+
+    /// The authorization response `iss` does not match the authorization
+    /// server, or is missing (see
+    /// [`Oid4vciClient::require_authorization_response_iss`]).
+    #[error("authorization response issuer mismatch (expected `{expected}`, found {found:?})")]
+    IssuerMismatch {
+        expected: String,
+        found: Option<String>,
+    },
+
+    /// The authorization server returned an error response.
+    #[error("authorization denied: {error}")]
+    AuthorizationDenied {
+        error: String,
+        description: Option<String>,
+    },
+
+    #[error("missing authorization code")]
+    MissingAuthorizationCode,
+
+    #[error("invalid authorization response: {0}")]
+    InvalidAuthorizationResponse(String),
+
+    /// An authorization server endpoint is not on the origin of its `issuer`.
+    #[error("authorization server endpoint `{endpoint}` is not on the origin of `{issuer}`")]
+    EndpointOriginMismatch { issuer: String, endpoint: String },
 
     /// The wallet is lost and doesn't know what credential to pick.
     #[error("ambiguous credential offer")]

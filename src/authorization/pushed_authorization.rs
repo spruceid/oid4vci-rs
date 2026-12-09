@@ -207,6 +207,12 @@ impl<'a> PushedAuthorizationRequest<'a> {
         self
     }
 
+    /// Sets the `resource` parameter (RFC 8707) to the given value, if any.
+    pub fn set_resource_option(mut self, resource: Option<&'a str>) -> Self {
+        self.inner = self.inner.set_resource_option(resource);
+        self
+    }
+
     pub fn set_client_assertion(self, client_assertion: String) -> Self {
         self.add_extra_param("client_assertion", client_assertion)
     }

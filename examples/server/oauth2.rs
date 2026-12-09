@@ -78,7 +78,17 @@ impl OAuth2Server for Server {
             Some(redirect_uri) => {
                 let client_id = request.client_id().clone();
                 let code = AuthorizationCode::new(Alphanumeric.sample_string(&mut rng(), 30));
-                let full_redirect_uri = request.grant(code.clone(), None).unwrap();
+                let issuer = match &self.config.authorization_server_metadata {
+                    Some(metadata) => metadata.issuer.to_string(),
+                    None => self
+                        .config
+                        .default_authorization_server_metadata()
+                        .issuer
+                        .to_string(),
+                };
+                let full_redirect_uri = request
+                    .grant_with_issuer(code.clone(), None, &issuer)
+                    .unwrap();
 
                 let m = AuthorizationCodeMetadata {
                     client_id,

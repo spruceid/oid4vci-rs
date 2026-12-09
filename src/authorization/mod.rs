@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod authorization_details;
+pub(crate) mod callback;
 pub mod pre_authorized_code;
 pub mod pushed_authorization;
 pub mod request;

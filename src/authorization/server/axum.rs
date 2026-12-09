@@ -175,6 +175,27 @@ impl<P> ServerAuthorizationRequest<P> {
     }
 
     pub fn grant(self, code: AuthorizationCode, default_uri: Option<&RedirectUrl>) -> Option<Url> {
+        self.grant_inner(code, default_uri, None)
+    }
+
+    /// Like [`Self::grant`], and adds the `iss` parameter (RFC 9207) with the
+    /// authorization server's issuer identifier, which clients use to detect
+    /// authorization server mix-up.
+    pub fn grant_with_issuer(
+        self,
+        code: AuthorizationCode,
+        default_uri: Option<&RedirectUrl>,
+        issuer: &str,
+    ) -> Option<Url> {
+        self.grant_inner(code, default_uri, Some(issuer))
+    }
+
+    fn grant_inner(
+        self,
+        code: AuthorizationCode,
+        default_uri: Option<&RedirectUrl>,
+        issuer: Option<&str>,
+    ) -> Option<Url> {
         let mut url = self.redirect_url(default_uri)?.url().clone();
 
         {
@@ -182,6 +203,9 @@ impl<P> ServerAuthorizationRequest<P> {
             query.append_pair("code", code.secret());
             if let Some(state) = self.state {
                 query.append_pair("state", &state);
+            }
+            if let Some(issuer) = issuer {
+                query.append_pair("iss", issuer);
             }
         }
 

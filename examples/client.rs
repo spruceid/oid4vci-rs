@@ -166,6 +166,7 @@ async fn require_authentication<C: Oid4vciClient>(
         None => RedirectUrl::new(format!("http://{authority}")).unwrap(),
     };
 
+    let callback_base = redirect_url.url().clone();
     let listener = tokio::net::TcpListener::bind(&authority).await?;
     let authentication = authentication
         .proceed_async(http_client, redirect_url)
@@ -191,20 +192,23 @@ async fn require_authentication<C: Oid4vciClient>(
 
     let (stream, _) = listener.accept().await?;
     let io = TokioIo::new(stream);
-    let authorization_code = Arc::new(OnceLock::new());
+    let callback_url = Arc::new(OnceLock::new());
     let connection = http1::Builder::new().keep_alive(false).serve_connection(
         io,
         service_fn(|request: Request<hyper::body::Incoming>| {
-            let authorization_code = authorization_code.clone();
+            let callback_url = callback_url.clone();
+            let callback_base = callback_base.clone();
             let client_state = authentication.state().secret().clone();
             async move {
                 let response =
                     match serde_urlencoded::from_str(request.uri().query().unwrap_or_default()) {
                         Ok(Stateful {
                             state: Some(state),
-                            value: AuthorizationResponseResult::Ok(AuthorizationResponse { code }),
+                            value: AuthorizationResponseResult::Ok(AuthorizationResponse { .. }),
                         }) if state == client_state => {
-                            let _ = authorization_code.set(code);
+                            if let Ok(url) = callback_base.join(&request.uri().to_string()) {
+                                let _ = callback_url.set(url);
+                            }
                             html_ok()
                         }
                         Ok(Stateful {
@@ -232,7 +236,7 @@ async fn require_authentication<C: Oid4vciClient>(
         }
     }
 
-    let authorization_code = authorization_code
+    let callback_url = callback_url
         .get()
         .cloned()
         .context("authentication failed")?;
@@ -240,7 +244,7 @@ async fn require_authentication<C: Oid4vciClient>(
     eprintln!("Authenticated!");
 
     authentication
-        .proceed_async(http_client, authorization_code)
+        .proceed_async(http_client, &callback_url)
         .await
         .map_err(Into::into)
 }

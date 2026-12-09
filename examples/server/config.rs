@@ -113,6 +113,11 @@ impl Config {
             metadata.pushed_authorization_request_endpoint = Some(self.par_endpoint());
         }
 
+        metadata.additional_fields_mut().insert(
+            "authorization_response_iss_parameter_supported".to_owned(),
+            true.into(),
+        );
+
         metadata
     }
 
