@@ -229,7 +229,9 @@ async fn require_authentication<C: Oid4vciClient>(
     };
 
     let listener = tokio::net::TcpListener::bind(&authority).await?;
-    let authentication = authentication.proceed(http_client, redirect_url).await?;
+    let authentication = authentication
+        .proceed(http_client, redirect_url.clone())
+        .await?;
 
     // Choose between auto auth, or manual auth.
     let (abort_sender, abort) = oneshot::channel();
@@ -251,29 +253,29 @@ async fn require_authentication<C: Oid4vciClient>(
 
     let (stream, _) = listener.accept().await?;
     let io = TokioIo::new(stream);
-    let authorization_code = Arc::new(OnceLock::new());
+    let callback_query = Arc::new(OnceLock::new());
     let connection = http1::Builder::new().keep_alive(false).serve_connection(
         io,
         service_fn(|request: Request<hyper::body::Incoming>| {
-            let authorization_code = authorization_code.clone();
+            let callback_query = callback_query.clone();
             let client_state = authentication.state().to_owned();
             async move {
-                let response = match serde_urlencoded::from_str(
-                    request.uri().query().unwrap_or_default(),
-                ) {
-                    Ok(Stateful {
-                        state: Some(state),
-                        value: ServerResult::Ok(AuthorizationCodeAuthorizationResponse { code }),
-                    }) if state == client_state => {
-                        let _ = authorization_code.set(code);
-                        html_ok()
-                    }
-                    Ok(Stateful {
-                        value: ServerResult::Err(response),
-                        state: Some(state),
-                    }) if state == client_state => html_err(Some(response)),
-                    _ => html_err(None),
-                };
+                let response =
+                    match serde_urlencoded::from_str(request.uri().query().unwrap_or_default()) {
+                        Ok(Stateful {
+                            state: Some(state),
+                            value: ServerResult::Ok(AuthorizationCodeAuthorizationResponse { .. }),
+                        }) if state == client_state => {
+                            let _ = callback_query
+                                .set(request.uri().query().unwrap_or_default().to_owned());
+                            html_ok()
+                        }
+                        Ok(Stateful {
+                            value: ServerResult::Err(response),
+                            state: Some(state),
+                        }) if state == client_state => html_err(Some(response)),
+                        _ => html_err(None),
+                    };
 
                 Result::<_, anyhow::Error>::Ok(Response::new(Full::new(Bytes::from(response))))
             }
@@ -291,15 +293,17 @@ async fn require_authentication<C: Oid4vciClient>(
         }
     }
 
-    let authorization_code = authorization_code
-        .get()
-        .cloned()
-        .context("authentication failed")?;
+    let callback_query = callback_query.get().context("authentication failed")?;
+    let mut callback_url = redirect_url;
+    callback_url.set_query(Some(
+        iref::uri::Query::new(callback_query.as_bytes())
+            .map_err(|_| anyhow::anyhow!("invalid query"))?,
+    ));
 
     eprintln!("Authenticated!");
 
     authentication
-        .proceed(http_client, authorization_code)
+        .proceed(http_client, &callback_url)
         .await
         .map_err(Into::into)
 }

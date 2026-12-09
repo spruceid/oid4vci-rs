@@ -42,6 +42,37 @@ pub enum ClientError {
     #[error("authorization failed")]
     Authorization(String),
 
+    /// The authorization response `state` is missing or does not match the
+    /// authorization request.
+    #[error("authorization response state mismatch")]
+    StateMismatch,
+
+    /// The authorization response `iss` does not match the authorization
+    /// server, or is missing (see
+    /// [`crate::client::Oid4vciClient::require_authorization_response_iss`]).
+    #[error("authorization response issuer mismatch (expected `{expected}`, found {found:?})")]
+    IssuerMismatch {
+        expected: String,
+        found: Option<String>,
+    },
+
+    /// The authorization server returned an error response.
+    #[error("authorization denied: {error}")]
+    AuthorizationDenied {
+        error: String,
+        description: Option<String>,
+    },
+
+    #[error("missing authorization code")]
+    MissingAuthorizationCode,
+
+    #[error("invalid authorization response: {0}")]
+    InvalidAuthorizationResponse(String),
+
+    /// An authorization server endpoint is not on the origin of its `issuer`.
+    #[error("authorization server endpoint `{endpoint}` is not on the origin of `{issuer}`")]
+    EndpointOriginMismatch { issuer: String, endpoint: String },
+
     #[error("missing deferred credential endpoint")]
     MissingDeferredCredentialEndpoint,
 

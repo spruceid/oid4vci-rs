@@ -200,13 +200,14 @@ async fn require_authentication<C: Oid4vciClient>(
     let (redirect_url, listener) =
         common::bind_redirect_listener(params.port, params.url.as_deref()).await?;
 
-    let authentication = authentication.proceed(http_client, redirect_url).await?;
+    let authentication = authentication
+        .proceed(http_client, redirect_url.clone())
+        .await?;
 
-    let authorization_code = common::obtain_authorization_code(
+    let callback_url = common::obtain_authorization_response(
         listener,
         authentication.redirect_url(),
-        authentication.state(),
-        None,
+        &redirect_url,
         auto_auth,
     )
     .await?;
@@ -214,7 +215,7 @@ async fn require_authentication<C: Oid4vciClient>(
     eprintln!("Authenticated!");
 
     authentication
-        .proceed(http_client, authorization_code)
+        .proceed(http_client, &callback_url)
         .await
         .map_err(Into::into)
 }

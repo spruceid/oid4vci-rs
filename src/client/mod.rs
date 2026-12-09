@@ -19,6 +19,7 @@ use crate::{
         authorization_details::{
             CredentialAuthorizationDetailsRequest, CredentialAuthorizationParams,
         },
+        callback::check_endpoint_origins,
         oauth2::{
             client_attestation::{AddClientAttestation, AttestedOAuth2Client},
             dpop::{AddDpop, OAuth2DpopClient},
@@ -58,6 +59,20 @@ pub trait Oid4vciClient:
 {
     /// OID4VCI profile.
     type Profile: Profile;
+
+    /// Whether an authorization response without `iss` (RFC 9207) is refused
+    /// even when the authorization server metadata does not set
+    /// `authorization_response_iss_parameter_supported`.
+    ///
+    /// Defaults to `true`. Without `iss`, a client can't tell which
+    /// authorization server issued a code: metadata from a malicious credential
+    /// issuer can forward the user to an honest authorization server that
+    /// doesn't send `iss`, and receive that server's code and PKCE verifier at
+    /// its own token endpoint (RFC 9700 §4.4). Return `false` only for
+    /// authorization servers you trust that don't implement RFC 9207.
+    fn require_authorization_response_iss(&self) -> bool {
+        true
+    }
 
     /// Configures the credentials requested for issuance in an Authorization
     /// Request.
@@ -171,6 +186,8 @@ pub trait Oid4vciClient:
                     authorization_server_url,
                 )
                 .await?;
+
+                check_authorization_code_endpoints(&authorization_server_metadata)?;
 
                 let issuer_state = grant.issuer_state.clone();
 
@@ -502,6 +519,23 @@ fn select_authorization_server<'a>(
             None => Ok(issuer),
         },
     }
+}
+
+/// Checks the authorization server endpoints used by the authorization code
+/// flow: the authorization, token and pushed authorization request endpoints
+/// must be on the origin of the authorization server's `issuer`.
+fn check_authorization_code_endpoints(
+    metadata: &Oid4vciAuthorizationServerMetadata,
+) -> Result<(), ClientError> {
+    check_endpoint_origins(
+        &metadata.issuer,
+        metadata
+            .authorization_endpoint
+            .iter()
+            .chain(&metadata.token_endpoint)
+            .chain(&metadata.extra.pushed_authorization_request_endpoint)
+            .map(|u| u.as_uri()),
+    )
 }
 
 /// Simple OID4VCI client.
