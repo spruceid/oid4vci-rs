@@ -114,6 +114,8 @@ impl Config {
             metadata.extra.pushed_authorization_request_endpoint = Some(self.par_endpoint());
         }
 
+        metadata.authorization_response_iss_parameter_supported = Some(true);
+
         metadata
     }
 

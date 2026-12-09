@@ -80,7 +80,18 @@ impl Server {
             Some(redirect_uri) => {
                 let client_id = request.client_id.clone();
                 let code = CodeBuf::new(Alphanumeric.sample_string(&mut rng(), 30)).unwrap();
-                let full_redirect_uri = request.grant(state, code.clone(), None).unwrap();
+                let mut full_redirect_uri = request.grant(state, code.clone(), None).unwrap();
+                // RFC 9207: name this authorization server in the response.
+                let issuer = self.config.default_authorization_server_metadata().issuer;
+                let query = format!(
+                    "{}&iss={}",
+                    full_redirect_uri
+                        .query()
+                        .map(|q| q.as_str())
+                        .unwrap_or_default(),
+                    pct_str::PctString::encode(issuer.as_str().chars(), pct_str::URIReserved)
+                );
+                full_redirect_uri.set_query(Some(iref::uri::Query::new(query.as_bytes()).unwrap()));
 
                 let m = AuthorizationCodeMetadata {
                     client_id,

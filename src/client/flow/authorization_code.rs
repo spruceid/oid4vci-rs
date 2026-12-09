@@ -17,8 +17,10 @@ use open_auth2::{
 
 use crate::{
     authorization::{
+        callback::check_authorization_response,
         issuer_state::AddIssuerState,
         oauth2::{client_attestation::AddClientAttestation, dpop::AddDpop},
+        resource::AddResource,
         server::Oid4vciAuthorizationServerMetadata,
     },
     client::{
@@ -44,6 +46,19 @@ pub struct AuthorizationCodeRequired<C: Oid4vciClient = SimpleOid4vciClient> {
 }
 
 impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
+    /// The `resource` (RFC 8707) to request the access token for.
+    ///
+    /// When the authorization server is not the credential issuer itself, the
+    /// token is requested for the credential issuer identifier (OID4VCI
+    /// §5.1.2), so that an authorization server that supports resource
+    /// indicators refuses, or audience-restricts, a token for a credential
+    /// issuer it does not serve.
+    fn resource(&self) -> Option<String> {
+        let credential_issuer = &self.credential_offer.params.credential_issuer;
+        (self.authorization_server_metadata.issuer.as_str() != credential_issuer.as_str())
+            .then(|| credential_issuer.to_string())
+    }
+
     pub(crate) fn new(
         client: C,
         credential_offer: ResolvedCredentialOffer<C::Profile>,
@@ -89,6 +104,7 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
         );
 
         let state = StateBuf::new_random();
+        let resource = self.resource();
 
         let server_redirect_url = match &self
             .authorization_server_metadata
@@ -105,6 +121,7 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
                     )
                     .with_state(Some(state.clone()))
                     .with_issuer_state(self.issuer_state.as_deref())
+                    .with_resource(resource.as_deref())
                     .with_authorization_details(&configuration.authorization_details)
                     .with_pkce_challenge(pkce_code_challenge)
                     .with_client_attestation_with(&self.authorization_server_metadata, jti.clone())
@@ -120,6 +137,7 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
                 )
                 .with_state(Some(state.clone()))
                 .with_issuer_state(self.issuer_state.as_deref())
+                .with_resource(resource.as_deref())
                 .with_authorization_details(&configuration.authorization_details)
                 .with_pkce_challenge(pkce_code_challenge)
                 .with_client_attestation_with(&self.authorization_server_metadata, jti.clone())
@@ -136,6 +154,7 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
             client_redirect_url: Some(client_redirect_url),
             server_redirect_url,
             state,
+            resource,
         })
     }
 
@@ -166,6 +185,7 @@ pub struct WaitingForAuthorizationCode<C: Oid4vciClient = SimpleOid4vciClient> {
     client_redirect_url: Option<UriBuf>,
     server_redirect_url: UriBuf,
     state: StateBuf,
+    resource: Option<String>,
 }
 
 impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
@@ -177,15 +197,47 @@ impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
         &self.state
     }
 
-    /// Generates the Client Attestation PoP's and DPoP proof's `jti` by
-    /// calling `jti` — at most once each, and only when needed. See
-    /// [`Self::proceed`] for a version that generates them randomly.
+    /// Checks the authorization response and returns its authorization code.
+    ///
+    /// `callback_url` is the full URL the authorization server redirected the
+    /// user agent to. See [`Self::proceed_with`] for the checks.
+    pub fn authorization_code(&self, callback_url: &Uri) -> Result<CodeBuf, ClientError> {
+        let code = check_authorization_response(
+            callback_url,
+            self.state.as_str(),
+            self.authorization_server_metadata.issuer.as_str(),
+            self.client.require_authorization_response_iss()
+                || self
+                    .authorization_server_metadata
+                    .authorization_response_iss_parameter_supported
+                    == Some(true),
+        )?;
+        CodeBuf::new(code).map_err(|e| ClientError::InvalidAuthorizationResponse(e.to_string()))
+    }
+
+    /// Completes the authorization code flow from the authorization response.
+    ///
+    /// `callback_url` is the full URL the authorization server redirected the
+    /// user agent to, query included. Before any request is sent, the
+    /// response is refused when:
+    /// - `state` is missing or differs from [`Self::state`];
+    /// - `iss` (RFC 9207) differs from the authorization server's `issuer`,
+    ///   or is missing (see
+    ///   [`Oid4vciClient::require_authorization_response_iss`]);
+    /// - it is an error response, or has no `code`.
+    ///
+    /// Then exchanges the code at the token endpoint. Generates the Client
+    /// Attestation PoP's and DPoP proof's `jti` by calling `jti` — at most
+    /// once each, and only when needed. See [`Self::proceed`] for a version
+    /// that generates them randomly.
     pub async fn proceed_with(
         self,
         http_client: &impl HttpClient,
-        authorization_code: CodeBuf,
+        callback_url: &Uri,
         jti: impl Fn() -> String + Send + Clone + 'static,
     ) -> Result<CredentialToken<C::Profile>, ClientError> {
+        let authorization_code = self.authorization_code(callback_url)?;
+
         let mut authorization_details = self
             .client
             .configure_token_request(&self.credential_offer)?;
@@ -207,6 +259,7 @@ impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
             .exchange_code(authorization_code, self.client_redirect_url)
             .with_authorization_details(&authorization_details)
             .with_pkce_verifier(&self.pkce_code_verifier)
+            .with_resource(self.resource.as_deref())
             .with_client_attestation_with(&self.authorization_server_metadata, jti.clone())
             .with_dpop_with(None, None, jti)
             .send(&http_client)
@@ -227,9 +280,9 @@ impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
     pub async fn proceed(
         self,
         http_client: &impl HttpClient,
-        authorization_code: CodeBuf,
+        callback_url: &Uri,
     ) -> Result<CredentialToken<C::Profile>, ClientError> {
-        self.proceed_with(http_client, authorization_code, crate::util::generate_jti)
+        self.proceed_with(http_client, callback_url, crate::util::generate_jti)
             .await
     }
 }
