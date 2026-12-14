@@ -19,7 +19,7 @@ use crate::{
         authorization_details::{
             CredentialAuthorizationDetailsRequest, CredentialAuthorizationParams,
         },
-        callback::check_endpoint_origins,
+        callback::{check_endpoint_origins, iss_required},
         oauth2::{
             client_attestation::{AddClientAttestation, AttestedOAuth2Client},
             dpop::{AddDpop, OAuth2DpopClient},
@@ -70,6 +70,12 @@ pub trait Oid4vciClient:
     /// doesn't send `iss`, and receive that server's code and PKCE verifier at
     /// its own token endpoint (RFC 9700 §4.4). Return `false` only for
     /// authorization servers you trust that don't implement RFC 9207.
+    ///
+    /// When this returns `false` and the metadata doesn't advertise RFC 9207,
+    /// the authorization code flow also requires the authorization, token and
+    /// pushed authorization request endpoints to be on the origin of the
+    /// authorization server's `issuer`
+    /// ([`ClientError::EndpointOriginMismatch`] otherwise).
     fn require_authorization_response_iss(&self) -> bool {
         true
     }
@@ -187,7 +193,10 @@ pub trait Oid4vciClient:
                 )
                 .await?;
 
-                check_authorization_code_endpoints(&authorization_server_metadata)?;
+                check_authorization_code_endpoints(
+                    &authorization_server_metadata,
+                    self.require_authorization_response_iss(),
+                )?;
 
                 let issuer_state = grant.issuer_state.clone();
 
@@ -522,11 +531,22 @@ fn select_authorization_server<'a>(
 }
 
 /// Checks the authorization server endpoints used by the authorization code
-/// flow: the authorization, token and pushed authorization request endpoints
-/// must be on the origin of the authorization server's `issuer`.
+/// flow when its authorization response may come without `iss`: the
+/// authorization, token and pushed authorization request endpoints must then be
+/// on the origin of the authorization server's `issuer`. With `iss` required,
+/// an authorization response from another server is refused at the callback
+/// (its `iss` differs), and endpoints may live on any host (RFC 8414).
 fn check_authorization_code_endpoints(
     metadata: &Oid4vciAuthorizationServerMetadata,
+    client_requires_iss: bool,
 ) -> Result<(), ClientError> {
+    if iss_required(
+        client_requires_iss,
+        metadata.authorization_response_iss_parameter_supported,
+    ) {
+        return Ok(());
+    }
+
     check_endpoint_origins(
         &metadata.issuer,
         metadata
@@ -674,5 +694,46 @@ where
 
     fn attestation_pop_signer(&self) -> &Self::Signer {
         &self.signer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Authorization server metadata with its token endpoint on another host.
+    fn split_metadata(iss_supported: Option<bool>) -> Oid4vciAuthorizationServerMetadata {
+        let mut metadata = json!({
+            "issuer": "https://as.example.com",
+            "authorization_endpoint": "https://login.example.com/authorize",
+            "token_endpoint": "https://api.example.com/token",
+            "dpop_signing_alg_values_supported": ["ES256"],
+        });
+        if let Some(supported) = iss_supported {
+            metadata["authorization_response_iss_parameter_supported"] = json!(supported);
+        }
+        serde_json::from_value(metadata).unwrap()
+    }
+
+    #[test]
+    fn endpoints_on_other_hosts_allowed_when_iss_required() {
+        for iss_supported in [None, Some(false), Some(true)] {
+            assert!(
+                check_authorization_code_endpoints(&split_metadata(iss_supported), true).is_ok()
+            );
+        }
+        assert!(check_authorization_code_endpoints(&split_metadata(Some(true)), false).is_ok());
+    }
+
+    #[test]
+    fn endpoints_on_other_hosts_refused_without_iss() {
+        for iss_supported in [None, Some(false)] {
+            assert!(matches!(
+                check_authorization_code_endpoints(&split_metadata(iss_supported), false),
+                Err(ClientError::EndpointOriginMismatch { .. })
+            ));
+        }
     }
 }

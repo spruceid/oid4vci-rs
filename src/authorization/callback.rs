@@ -86,13 +86,25 @@ pub(crate) fn check_authorization_response(
         .ok_or(ClientError::MissingAuthorizationCode)
 }
 
+/// Whether an authorization response must carry `iss` (RFC 9207): when the
+/// client requires it (see
+/// [`crate::client::Oid4vciClient::require_authorization_response_iss`]) or
+/// when the authorization server metadata sets
+/// `authorization_response_iss_parameter_supported`.
+pub(crate) fn iss_required(client_requires_iss: bool, iss_supported: Option<bool>) -> bool {
+    client_requires_iss || iss_supported == Some(true)
+}
+
 /// Checks that each endpoint is on the origin of the authorization server's
 /// `issuer`.
 ///
 /// The authorization server metadata comes from a document the credential
-/// issuer chose. Without this check, metadata can send the user to a real
-/// authorization server for sign-in and the resulting code, with its PKCE
-/// verifier, to another party's token endpoint.
+/// issuer chose: it can send the user to a real authorization server for
+/// sign-in and the resulting code, with its PKCE verifier, to another party's
+/// token endpoint. When `iss` is required, that authorization response is
+/// refused at the callback because the real server's `iss` differs from the
+/// metadata `issuer`; RFC 8414 does not restrict where endpoints live, so this
+/// check is only for authorization responses that may come without `iss`.
 pub(crate) fn check_endpoint_origins<'a>(
     issuer: &Uri,
     endpoints: impl IntoIterator<Item = &'a Uri>,
@@ -251,6 +263,15 @@ mod tests {
             check("app://cb?state=s1", false),
             Err(ClientError::MissingAuthorizationCode)
         ));
+    }
+
+    #[test]
+    fn iss_required_by_client_or_metadata() {
+        assert!(iss_required(true, None));
+        assert!(iss_required(true, Some(false)));
+        assert!(iss_required(false, Some(true)));
+        assert!(!iss_required(false, None));
+        assert!(!iss_required(false, Some(false)));
     }
 
     #[test]

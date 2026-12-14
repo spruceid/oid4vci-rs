@@ -70,6 +70,8 @@ pub enum ClientError {
     InvalidAuthorizationResponse(String),
 
     /// An authorization server endpoint is not on the origin of its `issuer`.
+    /// Only checked when the authorization response may come without `iss`
+    /// (see [`crate::client::Oid4vciClient::require_authorization_response_iss`]).
     #[error("authorization server endpoint `{endpoint}` is not on the origin of `{issuer}`")]
     EndpointOriginMismatch { issuer: String, endpoint: String },
 

@@ -17,7 +17,7 @@ use open_auth2::{
 
 use crate::{
     authorization::{
-        callback::check_authorization_response,
+        callback::{check_authorization_response, iss_required},
         issuer_state::AddIssuerState,
         oauth2::{client_attestation::AddClientAttestation, dpop::AddDpop},
         resource::AddResource,
@@ -206,11 +206,11 @@ impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
             callback_url,
             self.state.as_str(),
             self.authorization_server_metadata.issuer.as_str(),
-            self.client.require_authorization_response_iss()
-                || self
-                    .authorization_server_metadata
-                    .authorization_response_iss_parameter_supported
-                    == Some(true),
+            iss_required(
+                self.client.require_authorization_response_iss(),
+                self.authorization_server_metadata
+                    .authorization_response_iss_parameter_supported,
+            ),
         )?;
         CodeBuf::new(code).map_err(|e| ClientError::InvalidAuthorizationResponse(e.to_string()))
     }
