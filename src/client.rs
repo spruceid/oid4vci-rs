@@ -68,6 +68,12 @@ pub trait Oid4vciClient: Clone {
     /// doesn't send `iss`, and receive that server's code and PKCE verifier at
     /// its own token endpoint (RFC 9700 §4.4). Return `false` only for
     /// authorization servers you trust that don't implement RFC 9207.
+    ///
+    /// When this returns `false` and the metadata doesn't advertise RFC 9207,
+    /// the authorization code flow also requires the authorization, token and
+    /// pushed authorization request endpoints to be on the origin of the
+    /// authorization server's `issuer`
+    /// ([`ClientError::EndpointOriginMismatch`] otherwise).
     fn require_authorization_response_iss(&self) -> bool {
         true
     }
@@ -203,7 +209,10 @@ pub trait Oid4vciClient: Clone {
                 )
                 .await?;
 
-                check_authorization_code_endpoints(&authorization_server_metadata)?;
+                check_authorization_code_endpoints(
+                    &authorization_server_metadata,
+                    self.require_authorization_response_iss(),
+                )?;
 
                 let issuer_state = grant.issuer_state.clone();
 
@@ -292,7 +301,10 @@ pub trait Oid4vciClient: Clone {
                 let authorization_server_metadata =
                     AuthorizationServerMetadata::discover(http_client, authorization_server_url)?;
 
-                check_authorization_code_endpoints(&authorization_server_metadata)?;
+                check_authorization_code_endpoints(
+                    &authorization_server_metadata,
+                    self.require_authorization_response_iss(),
+                )?;
 
                 let issuer_state = grant.issuer_state.clone();
 
@@ -793,8 +805,10 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
     ) -> Result<WaitingForAuthorizationCode<C>, ClientError> {
         let (pkce_code_challenge, pkce_code_verifier) = PkceCodeChallenge::new_random_sha256();
         let resource = self.resource();
-        let iss_required = self.client.require_authorization_response_iss()
-            || iss_parameter_supported(&self.authorization_server_metadata);
+        let iss_required = iss_required(
+            self.client.require_authorization_response_iss(),
+            &self.authorization_server_metadata,
+        );
 
         let mut configuration = self.client.configure_authorization_request(
             &self.credential_offer,
@@ -862,8 +876,10 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
     ) -> Result<WaitingForAuthorizationCode<C>, ClientError> {
         let (pkce_code_challenge, pkce_code_verifier) = PkceCodeChallenge::new_random_sha256();
         let resource = self.resource();
-        let iss_required = self.client.require_authorization_response_iss()
-            || iss_parameter_supported(&self.authorization_server_metadata);
+        let iss_required = iss_required(
+            self.client.require_authorization_response_iss(),
+            &self.authorization_server_metadata,
+        );
 
         let mut configuration = self.client.configure_authorization_request(
             &self.credential_offer,
@@ -1058,11 +1074,19 @@ impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
 }
 
 /// Checks the authorization server endpoints used by the authorization code
-/// flow: the authorization, token and pushed authorization request endpoints
-/// must be on the origin of the authorization server's `issuer`.
+/// flow when its authorization response may come without `iss`: the
+/// authorization, token and pushed authorization request endpoints must then be
+/// on the origin of the authorization server's `issuer`. With `iss` required,
+/// an authorization response from another server is refused at the callback
+/// (its `iss` differs), and endpoints may live on any host (RFC 8414).
 fn check_authorization_code_endpoints(
     metadata: &AuthorizationServerMetadata,
+    client_requires_iss: bool,
 ) -> Result<(), ClientError> {
+    if iss_required(client_requires_iss, metadata) {
+        return Ok(());
+    }
+
     check_endpoint_origins(
         metadata.issuer.as_str(),
         metadata
@@ -1077,6 +1101,13 @@ fn check_authorization_code_endpoints(
                     .map(|u| u.as_str()),
             ),
     )
+}
+
+/// Whether an authorization response must carry `iss` (RFC 9207): when the
+/// client requires it (see [`Oid4vciClient::require_authorization_response_iss`])
+/// or when the authorization server metadata advertises it.
+fn iss_required(client_requires_iss: bool, metadata: &AuthorizationServerMetadata) -> bool {
+    client_requires_iss || iss_parameter_supported(metadata)
 }
 
 /// Whether the authorization server metadata sets
@@ -1147,6 +1178,8 @@ pub enum ClientError {
     InvalidAuthorizationResponse(String),
 
     /// An authorization server endpoint is not on the origin of its `issuer`.
+    /// Only checked when the authorization response may come without `iss`
+    /// (see [`Oid4vciClient::require_authorization_response_iss`]).
     #[error("authorization server endpoint `{endpoint}` is not on the origin of `{issuer}`")]
     EndpointOriginMismatch { issuer: String, endpoint: String },
 
@@ -1245,5 +1278,54 @@ impl<P: Profile> Oid4vciClient for SimpleOid4vciClient<P> {
 
     fn client_id(&self) -> &ClientId {
         &self.client_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Authorization server metadata with its endpoints on other hosts.
+    fn split_metadata(iss_supported: Option<bool>) -> AuthorizationServerMetadata {
+        let mut metadata = json!({
+            "issuer": "https://as.example.com",
+            "authorization_endpoint": "https://login.example.com/authorize",
+            "token_endpoint": "https://api.example.com/token",
+        });
+        if let Some(supported) = iss_supported {
+            metadata["authorization_response_iss_parameter_supported"] = json!(supported);
+        }
+        serde_json::from_value(metadata).unwrap()
+    }
+
+    #[test]
+    fn iss_required_by_client_or_metadata() {
+        assert!(iss_required(true, &split_metadata(None)));
+        assert!(iss_required(true, &split_metadata(Some(false))));
+        assert!(iss_required(false, &split_metadata(Some(true))));
+        assert!(!iss_required(false, &split_metadata(None)));
+        assert!(!iss_required(false, &split_metadata(Some(false))));
+    }
+
+    #[test]
+    fn endpoints_on_other_hosts_allowed_when_iss_required() {
+        for iss_supported in [None, Some(false), Some(true)] {
+            assert!(
+                check_authorization_code_endpoints(&split_metadata(iss_supported), true).is_ok()
+            );
+        }
+        assert!(check_authorization_code_endpoints(&split_metadata(Some(true)), false).is_ok());
+    }
+
+    #[test]
+    fn endpoints_on_other_hosts_refused_without_iss() {
+        for iss_supported in [None, Some(false)] {
+            assert!(matches!(
+                check_authorization_code_endpoints(&split_metadata(iss_supported), false),
+                Err(ClientError::EndpointOriginMismatch { .. })
+            ));
+        }
     }
 }

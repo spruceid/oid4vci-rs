@@ -86,9 +86,12 @@ pub(crate) fn check_authorization_response(
 /// `issuer`.
 ///
 /// The authorization server metadata comes from a document the credential
-/// issuer chose. Without this check, metadata can send the user to a real
-/// authorization server for sign-in and the resulting code, with its PKCE
-/// verifier, to another party's token endpoint.
+/// issuer chose: it can send the user to a real authorization server for
+/// sign-in and the resulting code, with its PKCE verifier, to another party's
+/// token endpoint. When `iss` is required, that authorization response is
+/// refused at the callback because the real server's `iss` differs from the
+/// metadata `issuer`; RFC 8414 does not restrict where endpoints live, so this
+/// check is only for authorization responses that may come without `iss`.
 pub(crate) fn check_endpoint_origins<'a>(
     issuer: &str,
     endpoints: impl IntoIterator<Item = &'a str>,
