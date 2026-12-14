@@ -21,9 +21,10 @@
 //! // Depending on the grant type, more authorization steps may be necessary.
 //! let credential_token = match state {
 //!   CredentialTokenState::RequiresAuthorization(state) => {
-//!     let full_redirect_url = state.proceed(&http_client, redirect_url);
-//!     let auth_code = do_authorization(full_redirect_url);
-//!     state.proceed(auth_code)?
+//!     let state = state.proceed(&http_client, redirect_url).await?;
+//!     // The full URL the user agent was redirected to, unchanged.
+//!     let callback_url = do_authorization(state.redirect_url());
+//!     state.proceed(&http_client, &callback_url).await?
 //!   }
 //!   CredentialTokenState::RequiresTxCode(state) => {
 //!     let tx_code = ask_for_tx_code(state.tx_code_definition());

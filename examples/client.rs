@@ -25,12 +25,7 @@ use oid4vci::{
     proof::{jwt::create_jwt_proof, Proofs},
     CredentialOffer,
 };
-use open_auth2::{
-    grant::authorization_code::AuthorizationCodeAuthorizationResponse,
-    reqwest,
-    server::{ErrorResponse, ServerResult},
-    ClientIdBuf, Stateful,
-};
+use open_auth2::{reqwest, ClientIdBuf};
 use ssi::{
     claims::{
         jws::{JwsSigner, JwsSignerInfo},
@@ -258,26 +253,9 @@ async fn require_authentication<C: Oid4vciClient>(
         io,
         service_fn(|request: Request<hyper::body::Incoming>| {
             let callback_query = callback_query.clone();
-            let client_state = authentication.state().to_owned();
             async move {
-                let response =
-                    match serde_urlencoded::from_str(request.uri().query().unwrap_or_default()) {
-                        Ok(Stateful {
-                            state: Some(state),
-                            value: ServerResult::Ok(AuthorizationCodeAuthorizationResponse { .. }),
-                        }) if state == client_state => {
-                            let _ = callback_query
-                                .set(request.uri().query().unwrap_or_default().to_owned());
-                            html_ok()
-                        }
-                        Ok(Stateful {
-                            value: ServerResult::Err(response),
-                            state: Some(state),
-                        }) if state == client_state => html_err(Some(response)),
-                        _ => html_err(None),
-                    };
-
-                Result::<_, anyhow::Error>::Ok(Response::new(Full::new(Bytes::from(response))))
+                let _ = callback_query.set(request.uri().query().unwrap_or_default().to_owned());
+                Result::<_, anyhow::Error>::Ok(Response::new(Full::new(Bytes::from(CALLBACK_PAGE))))
             }
         }),
     );
@@ -293,19 +271,18 @@ async fn require_authentication<C: Oid4vciClient>(
         }
     }
 
-    let callback_query = callback_query.get().context("authentication failed")?;
+    // The response goes to the library unchecked: `proceed` checks `state` and
+    // `iss`, and reports an error response as `AuthorizationDenied`.
+    let callback_query = callback_query.get().context("no authorization response")?;
     let mut callback_url = redirect_url;
     callback_url.set_query(Some(
         iref::uri::Query::new(callback_query.as_bytes())
             .map_err(|_| anyhow::anyhow!("invalid query"))?,
     ));
 
+    let token = authentication.proceed(http_client, &callback_url).await?;
     eprintln!("Authenticated!");
-
-    authentication
-        .proceed(http_client, &callback_url)
-        .await
-        .map_err(Into::into)
+    Ok(token)
 }
 
 async fn auto_authenticate(url: UriBuf) -> Result<(), anyhow::Error> {
@@ -334,20 +311,10 @@ async fn auto_authenticate(url: UriBuf) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-fn html_ok() -> String {
-    "<html><body><h1>Success!</h1><p>You can go back to the client now.</p></body></html>"
-        .to_owned()
-}
-
-fn html_err(response: Option<ErrorResponse>) -> String {
-    let description = response
-        .as_ref()
-        .and_then(|r| r.error_description.as_deref());
-    format!(
-        "<html><body><h1>Error</h1><p>{}</p></body></html>",
-        description.unwrap_or("Unknown error")
-    )
-}
+/// Shown for every authorization response: the client reports the outcome once
+/// it has checked the response.
+const CALLBACK_PAGE: &str = "<html><body><h1>Response received</h1>\
+    <p>You can go back to the client now.</p></body></html>";
 
 // Run for Pre-Authorized Code grants, with required Transaction Code.
 //

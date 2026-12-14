@@ -19,7 +19,6 @@ use crate::{
         authorization_details::{
             CredentialAuthorizationDetailsRequest, CredentialAuthorizationParams,
         },
-        callback::{check_endpoint_origins, iss_required},
         oauth2::{
             client_attestation::{AddClientAttestation, AttestedOAuth2Client},
             dpop::{AddDpop, OAuth2DpopClient},
@@ -60,23 +59,30 @@ pub trait Oid4vciClient:
     /// OID4VCI profile.
     type Profile: Profile;
 
-    /// Whether an authorization response without `iss` (RFC 9207) is refused
-    /// even when the authorization server metadata does not set
-    /// `authorization_response_iss_parameter_supported`.
+    /// Whether an authorization response from this authorization server is
+    /// refused when it has no `iss` (RFC 9207).
     ///
-    /// Defaults to `true`. Without `iss`, a client can't tell which
-    /// authorization server issued a code: metadata from a malicious credential
-    /// issuer can forward the user to an honest authorization server that
-    /// doesn't send `iss`, and receive that server's code and PKCE verifier at
-    /// its own token endpoint (RFC 9700 §4.4). Return `false` only for
-    /// authorization servers you trust that don't implement RFC 9207.
+    /// Defaults to `true`. Metadata that sets
+    /// `authorization_response_iss_parameter_supported` makes `iss` required
+    /// whatever this returns, and an `iss` that is present is always checked.
     ///
-    /// When this returns `false` and the metadata doesn't advertise RFC 9207,
-    /// the authorization code flow also requires the authorization, token and
-    /// pushed authorization request endpoints to be on the origin of the
-    /// authorization server's `issuer`
-    /// ([`ClientError::EndpointOriginMismatch`] otherwise).
-    fn require_authorization_response_iss(&self) -> bool {
+    /// The credential issuer chooses the authorization server, and `iss` is
+    /// what ties the response to that server rather than to another one (RFC
+    /// 9700 §4.4). Returning `false` gives up this mix-up protection for flows
+    /// with the given server, and nothing else in this library replaces it. Do
+    /// it only for servers you trust that don't send `iss`, by comparing
+    /// `issuer`, which discovery has checked (RFC 8414 §3.3); the other
+    /// metadata is the server's own claim.
+    ///
+    /// For those servers, use the other defense of RFC 9700 §4.4.2: give each
+    /// authorization server its own redirect URI, and before calling
+    /// [`WaitingForAuthorizationCode::proceed_with`], check that the response
+    /// arrived on the one given to this server. This library does not compare
+    /// the two.
+    fn require_authorization_response_iss(
+        &self,
+        _authorization_server_metadata: &Oid4vciAuthorizationServerMetadata,
+    ) -> bool {
         true
     }
 
@@ -192,11 +198,6 @@ pub trait Oid4vciClient:
                     authorization_server_url,
                 )
                 .await?;
-
-                check_authorization_code_endpoints(
-                    &authorization_server_metadata,
-                    self.require_authorization_response_iss(),
-                )?;
 
                 let issuer_state = grant.issuer_state.clone();
 
@@ -530,42 +531,17 @@ fn select_authorization_server<'a>(
     }
 }
 
-/// Checks the authorization server endpoints used by the authorization code
-/// flow when its authorization response may come without `iss`: the
-/// authorization, token and pushed authorization request endpoints must then be
-/// on the origin of the authorization server's `issuer`. With `iss` required,
-/// an authorization response from another server is refused at the callback
-/// (its `iss` differs), and endpoints may live on any host (RFC 8414).
-fn check_authorization_code_endpoints(
-    metadata: &Oid4vciAuthorizationServerMetadata,
-    client_requires_iss: bool,
-) -> Result<(), ClientError> {
-    if iss_required(
-        client_requires_iss,
-        metadata.authorization_response_iss_parameter_supported,
-    ) {
-        return Ok(());
-    }
-
-    check_endpoint_origins(
-        &metadata.issuer,
-        metadata
-            .authorization_endpoint
-            .iter()
-            .chain(&metadata.token_endpoint)
-            .chain(&metadata.extra.pushed_authorization_request_endpoint)
-            .map(|u| u.as_uri()),
-    )
-}
-
 /// Simple OID4VCI client.
 ///
-/// Uses the default methods implementations of [`Oid4vciClient`].
+/// Uses the default methods implementations of [`Oid4vciClient`], and requires
+/// `iss` in authorization responses except in flows with the servers given to
+/// [`Self::with_authorization_servers_without_iss`].
 pub struct SimpleOid4vciClient<S = NoSigner, P = StandardProfile> {
     client_id: ClientIdBuf,
     public_jwk: Option<JWK>,
     signer: S,
     client_attestation: Option<JwsBuf>,
+    authorization_servers_without_iss: Vec<UriBuf>,
     profile: PhantomData<P>,
 }
 
@@ -583,6 +559,7 @@ impl<P: Profile> SimpleOid4vciClient<NoSigner, P> {
             public_jwk: None,
             signer: NoSigner,
             client_attestation: None,
+            authorization_servers_without_iss: Vec::new(),
             profile: PhantomData,
         }
     }
@@ -595,6 +572,7 @@ impl<S, P> SimpleOid4vciClient<S, P> {
             public_jwk: self.public_jwk,
             signer,
             client_attestation: self.client_attestation,
+            authorization_servers_without_iss: self.authorization_servers_without_iss,
             profile: self.profile,
         }
     }
@@ -632,6 +610,25 @@ impl<S, P> SimpleOid4vciClient<S, P> {
     pub fn with_client_attestation(self, client_attestation: JwsBuf) -> Self {
         self.with_client_attestation_opt(Some(client_attestation))
     }
+
+    /// Accepts an authorization response without `iss` (RFC 9207) in flows with
+    /// the given authorization servers. Flows with any other server require it.
+    ///
+    /// `issuers` are the `issuer` identifiers of authorization servers (not of
+    /// credential issuers), compared as exact strings. See
+    /// [`Oid4vciClient::require_authorization_response_iss`] for what this
+    /// gives up and what to do instead.
+    pub fn with_authorization_servers_without_iss(self, issuers: Vec<UriBuf>) -> Self {
+        Self {
+            authorization_servers_without_iss: issuers,
+            ..self
+        }
+    }
+
+    /// See [`Self::with_authorization_servers_without_iss`].
+    pub fn set_authorization_servers_without_iss(&mut self, issuers: Vec<UriBuf>) {
+        self.authorization_servers_without_iss = issuers;
+    }
 }
 
 impl<S: Clone, P> Clone for SimpleOid4vciClient<S, P> {
@@ -641,6 +638,7 @@ impl<S: Clone, P> Clone for SimpleOid4vciClient<S, P> {
             public_jwk: self.public_jwk.clone(),
             signer: self.signer.clone(),
             client_attestation: self.client_attestation.clone(),
+            authorization_servers_without_iss: self.authorization_servers_without_iss.clone(),
             profile: PhantomData,
         }
     }
@@ -663,6 +661,16 @@ where
     P: Clone + Profile,
 {
     type Profile = P;
+
+    fn require_authorization_response_iss(
+        &self,
+        authorization_server_metadata: &Oid4vciAuthorizationServerMetadata,
+    ) -> bool {
+        !self
+            .authorization_servers_without_iss
+            .iter()
+            .any(|issuer| issuer.as_str() == authorization_server_metadata.issuer.as_str())
+    }
 }
 
 impl<S, P> OAuth2DpopClient for SimpleOid4vciClient<S, P>
@@ -694,46 +702,5 @@ where
 
     fn attestation_pop_signer(&self) -> &Self::Signer {
         &self.signer
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    /// Authorization server metadata with its token endpoint on another host.
-    fn split_metadata(iss_supported: Option<bool>) -> Oid4vciAuthorizationServerMetadata {
-        let mut metadata = json!({
-            "issuer": "https://as.example.com",
-            "authorization_endpoint": "https://login.example.com/authorize",
-            "token_endpoint": "https://api.example.com/token",
-            "dpop_signing_alg_values_supported": ["ES256"],
-        });
-        if let Some(supported) = iss_supported {
-            metadata["authorization_response_iss_parameter_supported"] = json!(supported);
-        }
-        serde_json::from_value(metadata).unwrap()
-    }
-
-    #[test]
-    fn endpoints_on_other_hosts_allowed_when_iss_required() {
-        for iss_supported in [None, Some(false), Some(true)] {
-            assert!(
-                check_authorization_code_endpoints(&split_metadata(iss_supported), true).is_ok()
-            );
-        }
-        assert!(check_authorization_code_endpoints(&split_metadata(Some(true)), false).is_ok());
-    }
-
-    #[test]
-    fn endpoints_on_other_hosts_refused_without_iss() {
-        for iss_supported in [None, Some(false)] {
-            assert!(matches!(
-                check_authorization_code_endpoints(&split_metadata(iss_supported), false),
-                Err(ClientError::EndpointOriginMismatch { .. })
-            ));
-        }
     }
 }

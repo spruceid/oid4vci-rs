@@ -47,14 +47,17 @@ pub enum ClientError {
     #[error("authorization response state mismatch")]
     StateMismatch,
 
-    /// The authorization response `iss` does not match the authorization
-    /// server, or is missing (see
+    /// The authorization response has no `iss` (RFC 9207), and this
+    /// authorization server must send it (see
     /// [`crate::client::Oid4vciClient::require_authorization_response_iss`]).
-    #[error("authorization response issuer mismatch (expected `{expected}`, found {found:?})")]
-    IssuerMismatch {
-        expected: String,
-        found: Option<String>,
-    },
+    /// `expected` is the authorization server's `issuer`.
+    #[error("authorization response has no `iss` (expected `{expected}`)")]
+    MissingIssuer { expected: String },
+
+    /// The authorization response `iss` is not the authorization server's
+    /// `issuer`.
+    #[error("authorization response issuer mismatch (expected `{expected}`, found `{found}`)")]
+    IssuerMismatch { expected: String, found: String },
 
     /// The authorization server returned an error response.
     #[error("authorization denied: {error}")]
@@ -68,12 +71,6 @@ pub enum ClientError {
 
     #[error("invalid authorization response: {0}")]
     InvalidAuthorizationResponse(String),
-
-    /// An authorization server endpoint is not on the origin of its `issuer`.
-    /// Only checked when the authorization response may come without `iss`
-    /// (see [`crate::client::Oid4vciClient::require_authorization_response_iss`]).
-    #[error("authorization server endpoint `{endpoint}` is not on the origin of `{issuer}`")]
-    EndpointOriginMismatch { issuer: String, endpoint: String },
 
     #[error("missing deferred credential endpoint")]
     MissingDeferredCredentialEndpoint,
