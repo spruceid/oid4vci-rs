@@ -16,7 +16,7 @@ use crate::{
             CredentialAuthorizationDetailsRequest, CredentialAuthorizationParams,
             TokenRequestAuthorizationDetails,
         },
-        callback::{check_authorization_response, check_endpoint_origins},
+        callback::check_authorization_response,
         pre_authorized_code::PreAuthorizedCodeClient,
         pushed_authorization::OAuth2PushAuthorizationClient,
         request::Oid4vciAuthorizationRequest,
@@ -58,23 +58,30 @@ pub trait Oid4vciClient: Clone {
     /// Returns the OAuth2 client identifier.
     fn client_id(&self) -> &ClientId;
 
-    /// Whether an authorization response without `iss` (RFC 9207) is refused
-    /// even when the authorization server metadata does not set
-    /// `authorization_response_iss_parameter_supported`.
+    /// Whether an authorization response from this authorization server is
+    /// refused when it has no `iss` (RFC 9207).
     ///
-    /// Defaults to `true`. Without `iss`, a client can't tell which
-    /// authorization server issued a code: metadata from a malicious credential
-    /// issuer can forward the user to an honest authorization server that
-    /// doesn't send `iss`, and receive that server's code and PKCE verifier at
-    /// its own token endpoint (RFC 9700 §4.4). Return `false` only for
-    /// authorization servers you trust that don't implement RFC 9207.
+    /// Defaults to `true`. Metadata that sets
+    /// `authorization_response_iss_parameter_supported` makes `iss` required
+    /// whatever this returns, and an `iss` that is present is always checked.
     ///
-    /// When this returns `false` and the metadata doesn't advertise RFC 9207,
-    /// the authorization code flow also requires the authorization, token and
-    /// pushed authorization request endpoints to be on the origin of the
-    /// authorization server's `issuer`
-    /// ([`ClientError::EndpointOriginMismatch`] otherwise).
-    fn require_authorization_response_iss(&self) -> bool {
+    /// The credential issuer chooses the authorization server, and `iss` is
+    /// what ties the response to that server rather than to another one (RFC
+    /// 9700 §4.4). Returning `false` gives up this mix-up protection for flows
+    /// with the given server, and nothing else in this library replaces it. Do
+    /// it only for servers you trust that don't send `iss`, by comparing
+    /// `issuer`, which discovery has checked (RFC 8414 §3.3); the other
+    /// metadata is the server's own claim.
+    ///
+    /// For those servers, use the other defense of RFC 9700 §4.4.2: give each
+    /// authorization server its own redirect URI, and before calling
+    /// [`WaitingForAuthorizationCode::proceed_async`], check that the response
+    /// arrived on the one given to this server. This library does not compare
+    /// the two.
+    fn require_authorization_response_iss(
+        &self,
+        _authorization_server_metadata: &AuthorizationServerMetadata,
+    ) -> bool {
         true
     }
 
@@ -209,11 +216,6 @@ pub trait Oid4vciClient: Clone {
                 )
                 .await?;
 
-                check_authorization_code_endpoints(
-                    &authorization_server_metadata,
-                    self.require_authorization_response_iss(),
-                )?;
-
                 let issuer_state = grant.issuer_state.clone();
 
                 Ok(CredentialTokenState::RequiresAuthorizationCode(
@@ -300,11 +302,6 @@ pub trait Oid4vciClient: Clone {
 
                 let authorization_server_metadata =
                     AuthorizationServerMetadata::discover(http_client, authorization_server_url)?;
-
-                check_authorization_code_endpoints(
-                    &authorization_server_metadata,
-                    self.require_authorization_response_iss(),
-                )?;
 
                 let issuer_state = grant.issuer_state.clone();
 
@@ -774,9 +771,10 @@ impl<P: Profile> TxCodeRequired<P> {
 /// resume the Credential Token query.
 ///
 /// You can get a redirect URL by calling the [`Self::proceed`] method, then
-/// redirect the user agent. Once the application gets the Authorization Code,
-/// you can proceed with the query by calling
-/// [`WaitingForAuthorizationCode::proceed`].
+/// redirect the user agent. Once the application gets the authorization
+/// response, pass the full callback URL to
+/// [`WaitingForAuthorizationCode::proceed`], which checks it and proceeds with
+/// the query.
 pub struct AuthorizationCodeRequired<C: Oid4vciClient = SimpleOid4vciClient> {
     client: C,
     credential_offer: ResolvedCredentialOffer<C::Profile>,
@@ -785,13 +783,10 @@ pub struct AuthorizationCodeRequired<C: Oid4vciClient = SimpleOid4vciClient> {
 }
 
 impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
-    /// The `resource` (RFC 8707) to request the access token for.
-    ///
-    /// When the authorization server is not the credential issuer itself, the
-    /// token is requested for the credential issuer identifier (OID4VCI
-    /// §5.1.2), so that an authorization server that supports resource
-    /// indicators refuses, or audience-restricts, a token for a credential
-    /// issuer it does not serve.
+    /// `resource` (RFC 8707): the credential issuer, unless it is its own
+    /// authorization server. OID4VCI §5.1.2 and §6.1 recommend it, but don't
+    /// require it, for `scope` requests (`authorization_details` use
+    /// `locations`).
     fn resource(&self) -> Option<String> {
         let credential_issuer = &self.credential_offer.params.credential_issuer;
         (self.authorization_server_metadata.issuer.as_str() != credential_issuer.as_str())
@@ -806,7 +801,8 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
         let (pkce_code_challenge, pkce_code_verifier) = PkceCodeChallenge::new_random_sha256();
         let resource = self.resource();
         let iss_required = iss_required(
-            self.client.require_authorization_response_iss(),
+            self.client
+                .require_authorization_response_iss(&self.authorization_server_metadata),
             &self.authorization_server_metadata,
         );
 
@@ -877,7 +873,8 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
         let (pkce_code_challenge, pkce_code_verifier) = PkceCodeChallenge::new_random_sha256();
         let resource = self.resource();
         let iss_required = iss_required(
-            self.client.require_authorization_response_iss(),
+            self.client
+                .require_authorization_response_iss(&self.authorization_server_metadata),
             &self.authorization_server_metadata,
         );
 
@@ -941,7 +938,7 @@ impl<C: Oid4vciClient> AuthorizationCodeRequired<C> {
 /// Waiting for an Authorization Code.
 ///
 /// Holds the necessary information to proceed with the Credential Request when
-/// the Authorization Code is received.
+/// the authorization response (the callback URL) is received.
 pub struct WaitingForAuthorizationCode<C: Oid4vciClient = SimpleOid4vciClient> {
     client: C,
     credential_offer: ResolvedCredentialOffer<C::Profile>,
@@ -985,8 +982,8 @@ impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
     /// response is refused when:
     /// - `state` is missing or differs from [`Self::state`];
     /// - `iss` (RFC 9207) differs from the authorization server's `issuer`,
-    ///   or is missing (see
-    ///   [`Oid4vciClient::require_authorization_response_iss`]);
+    ///   or is missing and
+    ///   [required](Oid4vciClient::require_authorization_response_iss);
     /// - it is an error response, or has no `code`.
     ///
     /// Then exchanges the code at the token endpoint.
@@ -1073,36 +1070,6 @@ impl<C: Oid4vciClient> WaitingForAuthorizationCode<C> {
     }
 }
 
-/// Checks the authorization server endpoints used by the authorization code
-/// flow when its authorization response may come without `iss`: the
-/// authorization, token and pushed authorization request endpoints must then be
-/// on the origin of the authorization server's `issuer`. With `iss` required,
-/// an authorization response from another server is refused at the callback
-/// (its `iss` differs), and endpoints may live on any host (RFC 8414).
-fn check_authorization_code_endpoints(
-    metadata: &AuthorizationServerMetadata,
-    client_requires_iss: bool,
-) -> Result<(), ClientError> {
-    if iss_required(client_requires_iss, metadata) {
-        return Ok(());
-    }
-
-    check_endpoint_origins(
-        metadata.issuer.as_str(),
-        metadata
-            .authorization_endpoint
-            .iter()
-            .map(|u| u.as_str())
-            .chain([metadata.token_endpoint.as_str()])
-            .chain(
-                metadata
-                    .pushed_authorization_request_endpoint
-                    .iter()
-                    .map(|u| u.as_str()),
-            ),
-    )
-}
-
 /// Whether an authorization response must carry `iss` (RFC 9207): when the
 /// client requires it (see [`Oid4vciClient::require_authorization_response_iss`])
 /// or when the authorization server metadata advertises it.
@@ -1155,14 +1122,17 @@ pub enum ClientError {
     #[error("authorization response state mismatch")]
     StateMismatch,
 
-    /// The authorization response `iss` does not match the authorization
-    /// server, or is missing (see
-    /// [`Oid4vciClient::require_authorization_response_iss`]).
-    #[error("authorization response issuer mismatch (expected `{expected}`, found {found:?})")]
-    IssuerMismatch {
-        expected: String,
-        found: Option<String>,
-    },
+    /// The authorization response has no `iss` (RFC 9207), and this
+    /// authorization server must send it (see
+    /// [`Oid4vciClient::require_authorization_response_iss`]). `expected` is
+    /// the authorization server's `issuer`.
+    #[error("authorization response has no `iss` (expected `{expected}`)")]
+    MissingIssuer { expected: String },
+
+    /// The authorization response `iss` is not the authorization server's
+    /// `issuer`.
+    #[error("authorization response issuer mismatch (expected `{expected}`, found `{found}`)")]
+    IssuerMismatch { expected: String, found: String },
 
     /// The authorization server returned an error response.
     #[error("authorization denied: {error}")]
@@ -1176,12 +1146,6 @@ pub enum ClientError {
 
     #[error("invalid authorization response: {0}")]
     InvalidAuthorizationResponse(String),
-
-    /// An authorization server endpoint is not on the origin of its `issuer`.
-    /// Only checked when the authorization response may come without `iss`
-    /// (see [`Oid4vciClient::require_authorization_response_iss`]).
-    #[error("authorization server endpoint `{endpoint}` is not on the origin of `{issuer}`")]
-    EndpointOriginMismatch { issuer: String, endpoint: String },
 
     /// The wallet is lost and doesn't know what credential to pick.
     #[error("ambiguous credential offer")]
@@ -1242,9 +1206,12 @@ fn select_authorization_server<'a>(
 
 /// Simple OID4VCI client.
 ///
-/// Uses the default methods implementations of [`Oid4vciClient`].
+/// Uses the default methods implementations of [`Oid4vciClient`], and requires
+/// `iss` in authorization responses except in flows with the servers given to
+/// [`Self::with_authorization_servers_without_iss`].
 pub struct SimpleOid4vciClient<P = StandardProfile> {
     client_id: ClientId,
+    authorization_servers_without_iss: Vec<UriBuf>,
     profile: PhantomData<P>,
 }
 
@@ -1252,6 +1219,7 @@ impl<P> Clone for SimpleOid4vciClient<P> {
     fn clone(&self) -> Self {
         Self {
             client_id: self.client_id.clone(),
+            authorization_servers_without_iss: self.authorization_servers_without_iss.clone(),
             profile: PhantomData,
         }
     }
@@ -1268,8 +1236,28 @@ impl<P: Profile> SimpleOid4vciClient<P> {
         std::mem::drop(profile); // It's just a marker.
         Self {
             client_id,
+            authorization_servers_without_iss: Vec::new(),
             profile: PhantomData,
         }
+    }
+
+    /// Accepts an authorization response without `iss` (RFC 9207) in flows with
+    /// the given authorization servers. Flows with any other server require it.
+    ///
+    /// `issuers` are the `issuer` identifiers of authorization servers (not of
+    /// credential issuers), compared as exact strings. See
+    /// [`Oid4vciClient::require_authorization_response_iss`] for what this
+    /// gives up and what to do instead.
+    pub fn with_authorization_servers_without_iss(self, issuers: Vec<UriBuf>) -> Self {
+        Self {
+            authorization_servers_without_iss: issuers,
+            ..self
+        }
+    }
+
+    /// See [`Self::with_authorization_servers_without_iss`].
+    pub fn set_authorization_servers_without_iss(&mut self, issuers: Vec<UriBuf>) {
+        self.authorization_servers_without_iss = issuers;
     }
 }
 
@@ -1279,6 +1267,16 @@ impl<P: Profile> Oid4vciClient for SimpleOid4vciClient<P> {
     fn client_id(&self) -> &ClientId {
         &self.client_id
     }
+
+    fn require_authorization_response_iss(
+        &self,
+        authorization_server_metadata: &AuthorizationServerMetadata,
+    ) -> bool {
+        !self
+            .authorization_servers_without_iss
+            .iter()
+            .any(|issuer| issuer.as_str() == authorization_server_metadata.issuer.as_str())
+    }
 }
 
 #[cfg(test)]
@@ -1287,8 +1285,7 @@ mod tests {
 
     use super::*;
 
-    /// Authorization server metadata with its endpoints on other hosts.
-    fn split_metadata(iss_supported: Option<bool>) -> AuthorizationServerMetadata {
+    fn metadata(iss_supported: Option<bool>) -> AuthorizationServerMetadata {
         let mut metadata = json!({
             "issuer": "https://as.example.com",
             "authorization_endpoint": "https://login.example.com/authorize",
@@ -1302,30 +1299,315 @@ mod tests {
 
     #[test]
     fn iss_required_by_client_or_metadata() {
-        assert!(iss_required(true, &split_metadata(None)));
-        assert!(iss_required(true, &split_metadata(Some(false))));
-        assert!(iss_required(false, &split_metadata(Some(true))));
-        assert!(!iss_required(false, &split_metadata(None)));
-        assert!(!iss_required(false, &split_metadata(Some(false))));
+        assert!(iss_required(true, &metadata(None)));
+        assert!(iss_required(true, &metadata(Some(false))));
+        assert!(iss_required(false, &metadata(Some(true))));
+        assert!(!iss_required(false, &metadata(None)));
+        assert!(!iss_required(false, &metadata(Some(false))));
+    }
+}
+
+#[cfg(test)]
+mod authorization_code_tests {
+    use std::{collections::HashMap, convert::Infallible, future::ready, sync::Mutex};
+
+    use oauth2::http;
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    const ISSUER: &str = "https://issuer.example.com";
+    const AS: &str = "https://as.example.com";
+
+    type Params = HashMap<String, String>;
+
+    /// A credential issuer ([`ISSUER`]) and its authorization server, whose
+    /// token and pushed authorization request endpoints are on another host
+    /// (RFC 8414 allows it).
+    struct MockHttp {
+        authorization_server: &'static str,
+        par: bool,
+        iss_supported: bool,
+        /// Form parameters of each POST request, by path.
+        posts: Mutex<Vec<(String, Params)>>,
     }
 
-    #[test]
-    fn endpoints_on_other_hosts_allowed_when_iss_required() {
-        for iss_supported in [None, Some(false), Some(true)] {
-            assert!(
-                check_authorization_code_endpoints(&split_metadata(iss_supported), true).is_ok()
-            );
+    impl MockHttp {
+        fn new(authorization_server: &'static str) -> Self {
+            Self {
+                authorization_server,
+                par: false,
+                iss_supported: false,
+                posts: Mutex::default(),
+            }
         }
-        assert!(check_authorization_code_endpoints(&split_metadata(Some(true)), false).is_ok());
+
+        /// The parameters of the only POST request sent to `path`.
+        fn post(&self, path: &str) -> Params {
+            let posts = self.posts.lock().unwrap();
+            let mut params = posts.iter().filter(|(p, _)| p == path).map(|(_, p)| p);
+            let result = params.next().expect("no request").clone();
+            assert!(params.next().is_none(), "several requests to {path}");
+            result
+        }
+
+        fn issuer_metadata(&self) -> Value {
+            let mut metadata = json!({
+                "credential_issuer": ISSUER,
+                "credential_endpoint": format!("{ISSUER}/credential"),
+                "credential_configurations_supported": {
+                    "PID": { "format": "dc+sd-jwt", "scope": "pid", "vct": "urn:pid" }
+                },
+            });
+            if self.authorization_server != ISSUER {
+                metadata["authorization_servers"] = json!([self.authorization_server]);
+            }
+            metadata
+        }
+
+        fn authorization_server_metadata(&self) -> Value {
+            let mut metadata = json!({
+                "issuer": self.authorization_server,
+                "authorization_endpoint": format!("{}/authorize", self.authorization_server),
+                "token_endpoint": "https://api.example.com/token",
+                "authorization_response_iss_parameter_supported": self.iss_supported,
+            });
+            if self.par {
+                metadata["pushed_authorization_request_endpoint"] =
+                    json!("https://api.example.com/par");
+            }
+            metadata
+        }
+
+        fn respond(&self, request: HttpRequest) -> Result<HttpResponse, Infallible> {
+            let path = request.uri().path().to_owned();
+            if request.method() == Method::POST {
+                let params = serde_urlencoded::from_bytes(request.body()).unwrap();
+                self.posts.lock().unwrap().push((path.clone(), params));
+            }
+
+            let (status, body) = match path.as_str() {
+                "/.well-known/openid-credential-issuer" => (200, self.issuer_metadata()),
+                "/.well-known/oauth-authorization-server" => {
+                    (200, self.authorization_server_metadata())
+                }
+                // The client only reads a 200 from this endpoint.
+                "/par" => (200, json!({ "request_uri": "urn:par:1", "expires_in": 60 })),
+                "/token" => (200, json!({ "access_token": "t", "token_type": "Bearer" })),
+                _ => panic!("unexpected request to {path}"),
+            };
+
+            Ok(http::Response::builder()
+                .status(status)
+                .header("Content-Type", "application/json")
+                .body(serde_json::to_vec(&body).unwrap())
+                .unwrap())
+        }
     }
 
-    #[test]
-    fn endpoints_on_other_hosts_refused_without_iss() {
-        for iss_supported in [None, Some(false)] {
+    fn client() -> SimpleOid4vciClient {
+        SimpleOid4vciClient::new(ClientId::new("wallet".to_owned()))
+    }
+
+    fn client_allowing_missing_iss(authorization_server: &str) -> SimpleOid4vciClient {
+        client().with_authorization_servers_without_iss(vec![UriBuf::new(
+            authorization_server.as_bytes().to_vec(),
+        )
+        .unwrap()])
+    }
+
+    /// Whether a test goes through the blocking methods or the `_async` ones.
+    #[derive(Clone, Copy, Debug)]
+    enum Mode {
+        Sync,
+        Async,
+    }
+
+    const MODES: [Mode; 2] = [Mode::Sync, Mode::Async];
+
+    /// Runs the flow up to the authorization request.
+    async fn start(
+        mode: Mode,
+        client: SimpleOid4vciClient,
+        http: &MockHttp,
+    ) -> WaitingForAuthorizationCode {
+        let offer: CredentialOffer = serde_json::from_value(json!({
+            "credential_offer": {
+                "credential_issuer": ISSUER,
+                "credential_configuration_ids": ["PID"],
+                "grants": { "authorization_code": {} },
+            }
+        }))
+        .unwrap();
+        let redirect_url = RedirectUrl::new("wallet://cb".to_owned()).unwrap();
+        let sync_http = |request| http.respond(request);
+        let async_http = |request| ready(http.respond(request));
+
+        let state = match mode {
+            Mode::Sync => {
+                let offer = client.resolve_offer(&sync_http, offer).unwrap();
+                client.accept_offer(&sync_http, offer).unwrap()
+            }
+            Mode::Async => {
+                let offer = client
+                    .resolve_offer_async(&async_http, offer)
+                    .await
+                    .unwrap();
+                client.accept_offer_async(&async_http, offer).await.unwrap()
+            }
+        };
+        let CredentialTokenState::RequiresAuthorizationCode(flow) = state else {
+            panic!("expected the authorization code grant")
+        };
+        match mode {
+            Mode::Sync => flow.proceed(&sync_http, redirect_url).unwrap(),
+            Mode::Async => flow.proceed_async(&async_http, redirect_url).await.unwrap(),
+        }
+    }
+
+    /// Completes the flow with a matching `state` and the given `iss`.
+    async fn finish(
+        mode: Mode,
+        flow: WaitingForAuthorizationCode,
+        http: &MockHttp,
+        iss: Option<&str>,
+    ) -> Result<(), ClientError> {
+        let mut callback_url = Url::parse("wallet://cb").unwrap();
+        callback_url
+            .query_pairs_mut()
+            .append_pair("code", "c1")
+            .append_pair("state", flow.state().secret())
+            .extend_pairs(iss.map(|iss| ("iss", iss)));
+        match mode {
+            Mode::Sync => flow.proceed(&|request| http.respond(request), &callback_url),
+            Mode::Async => {
+                flow.proceed_async(&|request| ready(http.respond(request)), &callback_url)
+                    .await
+            }
+        }
+        .map(|_| ())
+    }
+
+    fn query(url: &Url) -> Params {
+        url.query_pairs().into_owned().collect()
+    }
+
+    #[tokio::test]
+    async fn resource_omitted_when_issuer_is_its_own_authorization_server() {
+        for (mode, par) in MODES.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+            let http = MockHttp {
+                par,
+                ..MockHttp::new(ISSUER)
+            };
+            let flow = start(mode, client(), &http).await;
+            assert_eq!(flow.resource, None);
+            let authorization_request = if par {
+                http.post("/par")
+            } else {
+                query(flow.redirect_url())
+            };
+            finish(mode, flow, &http, Some(ISSUER)).await.unwrap();
+
+            // `scope` shows that these are the request's own parameters.
+            assert_eq!(authorization_request["scope"], "pid");
+            assert!(!authorization_request.contains_key("resource"));
+            assert_eq!(http.post("/token")["code"], "c1");
+            assert!(!http.post("/token").contains_key("resource"));
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_names_the_issuer_in_authorization_url_and_token_request() {
+        for mode in MODES {
+            let http = MockHttp::new(AS);
+            let flow = start(mode, client(), &http).await;
+            let authorization_request = query(flow.redirect_url());
+            finish(mode, flow, &http, Some(AS)).await.unwrap();
+
+            assert_eq!(authorization_request["scope"], "pid");
+            assert_eq!(authorization_request["resource"], ISSUER);
+            assert_eq!(http.post("/token")["code"], "c1");
+            assert_eq!(http.post("/token")["resource"], ISSUER);
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_names_the_issuer_in_pushed_authorization_request() {
+        for mode in MODES {
+            let http = MockHttp {
+                par: true,
+                ..MockHttp::new(AS)
+            };
+            let flow = start(mode, client(), &http).await;
+            assert_eq!(query(flow.redirect_url())["request_uri"], "urn:par:1");
+            finish(mode, flow, &http, Some(AS)).await.unwrap();
+
+            assert_eq!(http.post("/par")["scope"], "pid");
+            assert_eq!(http.post("/par")["resource"], ISSUER);
+            assert_eq!(http.post("/token")["resource"], ISSUER);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_iss_accepted_from_listed_authorization_server() {
+        for mode in MODES {
+            let http = MockHttp::new(AS);
+            let flow = start(mode, client_allowing_missing_iss(AS), &http).await;
+            finish(mode, flow, &http, None).await.unwrap();
+            assert_eq!(http.post("/token")["code"], "c1");
+        }
+    }
+
+    /// The list names authorization servers, as exact strings: not the
+    /// credential issuer, and not a similar identifier.
+    #[tokio::test]
+    async fn missing_iss_refused_from_unlisted_authorization_server() {
+        for mode in MODES {
+            for client in [
+                client(),
+                client_allowing_missing_iss("https://other.example.com"),
+                client_allowing_missing_iss(ISSUER),
+                client_allowing_missing_iss(&format!("{AS}/")),
+                client_allowing_missing_iss("HTTPS://as.example.com"),
+            ] {
+                let http = MockHttp::new(AS);
+                let flow = start(mode, client, &http).await;
+                let result = finish(mode, flow, &http, None).await;
+                assert!(
+                    matches!(&result, Err(ClientError::MissingIssuer { expected }) if expected == AS),
+                    "{mode:?}: {result:?}"
+                );
+                assert!(http.posts.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn listed_authorization_server_must_send_iss_it_advertises() {
+        for mode in MODES {
+            let http = MockHttp {
+                iss_supported: true,
+                ..MockHttp::new(AS)
+            };
+            let flow = start(mode, client_allowing_missing_iss(AS), &http).await;
             assert!(matches!(
-                check_authorization_code_endpoints(&split_metadata(iss_supported), false),
-                Err(ClientError::EndpointOriginMismatch { .. })
+                finish(mode, flow, &http, None).await,
+                Err(ClientError::MissingIssuer { .. })
             ));
+            assert!(http.posts.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_iss_refused_from_listed_authorization_server() {
+        for mode in MODES {
+            let http = MockHttp::new(AS);
+            let flow = start(mode, client_allowing_missing_iss(AS), &http).await;
+            assert!(matches!(
+                finish(mode, flow, &http, Some("https://other.example.com")).await,
+                Err(ClientError::IssuerMismatch { found, .. }) if found == "https://other.example.com"
+            ));
+            assert!(http.posts.lock().unwrap().is_empty());
         }
     }
 }

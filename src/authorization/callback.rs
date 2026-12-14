@@ -1,7 +1,7 @@
-//! Checks on the authorization server and on the authorization response that
-//! protect the authorization code flow against authorization server mix-up
-//! (RFC 9700 §4.4) and CSRF (RFC 6749 §10.12).
-use oauth2::url::{Origin, Url};
+//! Checks on the authorization response that protect the authorization code
+//! flow against authorization server mix-up (RFC 9700 §4.4) and CSRF (RFC 6749
+//! §10.12).
+use oauth2::url::Url;
 
 use crate::client::ClientError;
 
@@ -23,9 +23,8 @@ struct ResponseParams {
 ///
 /// 1. `state` must be present and equal `expected_state`.
 /// 2. `iss` (RFC 9207), when present, must equal `expected_issuer` by simple
-///    string comparison. When absent, the response is refused if
-///    `iss_required` is set: by default always, see
-///    [`crate::client::Oid4vciClient::require_authorization_response_iss`].
+///    string comparison. When absent, the response is refused with
+///    [`ClientError::MissingIssuer`] if `iss_required` is set.
 /// 3. An `error` response is returned as [`ClientError::AuthorizationDenied`].
 /// 4. `code` must be present.
 ///
@@ -60,13 +59,18 @@ pub(crate) fn check_authorization_response(
 
     match params.iss.as_deref() {
         Some(iss) if iss == expected_issuer => {}
-        None if !iss_required => {}
-        found => {
+        Some(iss) => {
             return Err(ClientError::IssuerMismatch {
                 expected: expected_issuer.to_owned(),
-                found: found.map(ToOwned::to_owned),
+                found: iss.to_owned(),
             })
         }
+        None if iss_required => {
+            return Err(ClientError::MissingIssuer {
+                expected: expected_issuer.to_owned(),
+            })
+        }
+        None => {}
     }
 
     if let Some(error) = params.error {
@@ -80,46 +84,6 @@ pub(crate) fn check_authorization_response(
         .code
         .filter(|code| !code.is_empty())
         .ok_or(ClientError::MissingAuthorizationCode)
-}
-
-/// Checks that each endpoint is on the origin of the authorization server's
-/// `issuer`.
-///
-/// The authorization server metadata comes from a document the credential
-/// issuer chose: it can send the user to a real authorization server for
-/// sign-in and the resulting code, with its PKCE verifier, to another party's
-/// token endpoint. When `iss` is required, that authorization response is
-/// refused at the callback because the real server's `iss` differs from the
-/// metadata `issuer`; RFC 8414 does not restrict where endpoints live, so this
-/// check is only for authorization responses that may come without `iss`.
-pub(crate) fn check_endpoint_origins<'a>(
-    issuer: &str,
-    endpoints: impl IntoIterator<Item = &'a str>,
-) -> Result<(), ClientError> {
-    let issuer_origin = origin(issuer).ok_or_else(|| ClientError::EndpointOriginMismatch {
-        issuer: issuer.to_owned(),
-        endpoint: issuer.to_owned(),
-    })?;
-
-    for endpoint in endpoints {
-        if origin(endpoint).as_ref() != Some(&issuer_origin) {
-            return Err(ClientError::EndpointOriginMismatch {
-                issuer: issuer.to_owned(),
-                endpoint: endpoint.to_owned(),
-            });
-        }
-    }
-
-    Ok(())
-}
-
-/// Returns the tuple origin of `url`. Opaque origins (non-hierarchical
-/// schemes) are never equal to anything, so they count as no origin.
-fn origin(url: &str) -> Option<Origin> {
-    Url::parse(url)
-        .ok()
-        .map(|url| url.origin())
-        .filter(Origin::is_tuple)
 }
 
 #[cfg(test)]
@@ -178,7 +142,7 @@ mod tests {
         assert_eq!(check("app://cb?code=c1&state=s1", false).unwrap(), "c1");
         assert!(matches!(
             check("app://cb?code=c1&state=s1", true),
-            Err(ClientError::IssuerMismatch { found: None, .. })
+            Err(ClientError::MissingIssuer { expected }) if expected == AS
         ));
     }
 
@@ -230,30 +194,5 @@ mod tests {
             check("app://cb?state=s1", false),
             Err(ClientError::MissingAuthorizationCode)
         ));
-    }
-
-    #[test]
-    fn endpoint_origins() {
-        let ok = check_endpoint_origins(
-            "https://as.example.com/tenant",
-            [
-                "https://as.example.com/authorize",
-                "https://as.example.com:443/token",
-            ],
-        );
-        assert!(ok.is_ok());
-
-        for bad in [
-            "https://evil.example/token",
-            "http://as.example.com/token",
-            "https://as.example.com:8443/token",
-            "https://sub.as.example.com/token",
-            "app://token",
-        ] {
-            assert!(
-                check_endpoint_origins(AS, ["https://as.example.com/authorize", bad]).is_err(),
-                "{bad}"
-            );
-        }
     }
 }

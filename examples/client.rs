@@ -16,10 +16,6 @@ use hyper_util::rt::TokioIo;
 use iref::UriBuf;
 use oauth2::{reqwest, url::Url, ClientId, RedirectUrl};
 use oid4vci::{
-    authorization::{
-        response::{AuthorizationResponse, AuthorizationResponseResult},
-        Stateful,
-    },
     client::{
         AuthorizationCodeRequired, CredentialToken, CredentialTokenState, Oid4vciClient,
         SimpleOid4vciClient, TxCodeRequired,
@@ -198,29 +194,11 @@ async fn require_authentication<C: Oid4vciClient>(
         service_fn(|request: Request<hyper::body::Incoming>| {
             let callback_url = callback_url.clone();
             let callback_base = callback_base.clone();
-            let client_state = authentication.state().secret().clone();
             async move {
-                let response =
-                    match serde_urlencoded::from_str(request.uri().query().unwrap_or_default()) {
-                        Ok(Stateful {
-                            state: Some(state),
-                            value: AuthorizationResponseResult::Ok(AuthorizationResponse { .. }),
-                        }) if state == client_state => {
-                            if let Ok(url) = callback_base.join(&request.uri().to_string()) {
-                                let _ = callback_url.set(url);
-                            }
-                            html_ok()
-                        }
-                        Ok(Stateful {
-                            value: AuthorizationResponseResult::Err(response),
-                            state: Some(state),
-                        }) if state == client_state => {
-                            html_err(response.error_description().map(String::as_str))
-                        }
-                        _ => html_err(None),
-                    };
-
-                Result::<_, anyhow::Error>::Ok(Response::new(Full::new(Bytes::from(response))))
+                if let Ok(url) = callback_base.join(&request.uri().to_string()) {
+                    let _ = callback_url.set(url);
+                }
+                Result::<_, anyhow::Error>::Ok(Response::new(Full::new(Bytes::from(CALLBACK_PAGE))))
             }
         }),
     );
@@ -236,17 +214,14 @@ async fn require_authentication<C: Oid4vciClient>(
         }
     }
 
-    let callback_url = callback_url
-        .get()
-        .cloned()
-        .context("authentication failed")?;
-
+    // The response goes to the library unchecked: `proceed_async` checks `state`
+    // and `iss`, and reports an error response as `AuthorizationDenied`.
+    let callback_url = callback_url.get().context("no authorization response")?;
+    let token = authentication
+        .proceed_async(http_client, callback_url)
+        .await?;
     eprintln!("Authenticated!");
-
-    authentication
-        .proceed_async(http_client, &callback_url)
-        .await
-        .map_err(Into::into)
+    Ok(token)
 }
 
 async fn auto_authenticate(url: Url) -> Result<(), anyhow::Error> {
@@ -275,17 +250,10 @@ async fn auto_authenticate(url: Url) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-fn html_ok() -> String {
-    "<html><body><h1>Success!</h1><p>You can go back to the client now.</p></body></html>"
-        .to_owned()
-}
-
-fn html_err(message: Option<&str>) -> String {
-    format!(
-        "<html><body><h1>Error</h1><p>{}</p></body></html>",
-        message.unwrap_or("Unknown error")
-    )
-}
+/// Shown for every authorization response: the client reports the outcome once
+/// it has checked the response.
+const CALLBACK_PAGE: &str = "<html><body><h1>Response received</h1>\
+    <p>You can go back to the client now.</p></body></html>";
 
 // Run for Pre-Authorized Code grants, with required Transaction Code.
 //
