@@ -1,6 +1,8 @@
 pub mod authorization_details;
+pub(crate) mod callback;
 pub mod issuer_state;
 pub mod oauth2;
+pub mod resource;
 pub mod server;
 
 #[cfg(test)]

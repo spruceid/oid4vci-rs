@@ -234,6 +234,67 @@ pub async fn obtain_authorization_code(
         .context("authentication failed")
 }
 
+/// Waits for the Authorization Response and returns it as the client
+/// redirect URL with the response's query.
+///
+/// Unlike [`obtain_authorization_code`], this does not check the response:
+/// the caller hands it to a client that checks `state` and `iss` itself.
+pub async fn obtain_authorization_response(
+    listener: TcpListener,
+    redirect_url: &Uri,
+    client_redirect_url: &Uri,
+    auto: bool,
+) -> anyhow::Result<UriBuf> {
+    let (abort_sender, abort) = oneshot::channel();
+    if auto {
+        let redirect_url = redirect_url.to_owned();
+        tokio::spawn(async move {
+            if let Err(e) = auto_authenticate(redirect_url).await {
+                let _ = abort_sender.send(e);
+            }
+        });
+    } else {
+        eprintln!("Authentication is required through the following link:");
+        eprintln!();
+        eprintln!("  {redirect_url}");
+        eprintln!();
+    }
+
+    eprintln!("Waiting on authentication...");
+
+    let (stream, _) = listener.accept().await?;
+    let io = TokioIo::new(stream);
+    let query = Arc::new(OnceLock::new());
+    let connection = http1::Builder::new().keep_alive(false).serve_connection(
+        io,
+        service_fn(|request: Request<hyper::body::Incoming>| {
+            let query = query.clone();
+            async move {
+                let _ = query.set(request.uri().query().unwrap_or_default().to_owned());
+                Result::<_, anyhow::Error>::Ok(Response::new(Full::new(Bytes::from(html_ok()))))
+            }
+        }),
+    );
+
+    select! {
+        result = connection => {
+            result?;
+        },
+        error = abort => {
+            if let Ok(e) = error {
+                return Err(e);
+            }
+        }
+    }
+
+    let query = query.get().context("authentication failed")?;
+    let mut callback_url = client_redirect_url.to_owned();
+    callback_url.set_query(Some(
+        iref::uri::Query::new(query.as_bytes()).map_err(|_| anyhow::anyhow!("invalid query"))?,
+    ));
+    Ok(callback_url)
+}
+
 async fn auto_authenticate(url: UriBuf) -> anyhow::Result<()> {
     let client = reqwest::Client::new();
 

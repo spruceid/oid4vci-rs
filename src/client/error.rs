@@ -42,6 +42,36 @@ pub enum ClientError {
     #[error("authorization failed")]
     Authorization(String),
 
+    /// The authorization response `state` is missing or does not match the
+    /// authorization request.
+    #[error("authorization response state mismatch")]
+    StateMismatch,
+
+    /// The authorization response has no `iss` (RFC 9207), and this
+    /// authorization server must send it (see
+    /// [`crate::client::Oid4vciClient::require_authorization_response_iss`]).
+    /// `expected` is the authorization server's `issuer`.
+    #[error("authorization response has no `iss` (expected `{expected}`)")]
+    MissingIssuer { expected: String },
+
+    /// The authorization response `iss` is not the authorization server's
+    /// `issuer`.
+    #[error("authorization response issuer mismatch (expected `{expected}`, found `{found}`)")]
+    IssuerMismatch { expected: String, found: String },
+
+    /// The authorization server returned an error response.
+    #[error("authorization denied: {error}")]
+    AuthorizationDenied {
+        error: String,
+        description: Option<String>,
+    },
+
+    #[error("missing authorization code")]
+    MissingAuthorizationCode,
+
+    #[error("invalid authorization response: {0}")]
+    InvalidAuthorizationResponse(String),
+
     #[error("missing deferred credential endpoint")]
     MissingDeferredCredentialEndpoint,
 

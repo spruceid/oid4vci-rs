@@ -80,7 +80,13 @@ impl Server {
             Some(redirect_uri) => {
                 let client_id = request.client_id.clone();
                 let code = CodeBuf::new(Alphanumeric.sample_string(&mut rng(), 30)).unwrap();
-                let full_redirect_uri = request.grant(state, code.clone(), None).unwrap();
+                let mut full_redirect_uri = request.grant(state, code.clone(), None).unwrap();
+                // RFC 9207: name this authorization server in the response.
+                append_query_pair(
+                    &mut full_redirect_uri,
+                    "iss",
+                    self.config.credential_issuer().as_str(),
+                );
 
                 let m = AuthorizationCodeMetadata {
                     client_id,
@@ -290,6 +296,16 @@ impl fmt::Display for TokenType {
 }
 
 impl open_auth2::endpoints::token::TokenType for TokenType {}
+
+/// Appends a form-encoded parameter to the query of `uri`.
+fn append_query_pair(uri: &mut UriBuf, name: &str, value: &str) {
+    let mut query = uri
+        .query()
+        .map(|query| format!("{query}&"))
+        .unwrap_or_default();
+    query.push_str(&serde_urlencoded::to_string([(name, value)]).unwrap());
+    uri.set_query(Some(iref::uri::Query::new(query.as_bytes()).unwrap()));
+}
 
 struct Redirect(UriBuf);
 

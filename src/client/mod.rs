@@ -59,6 +59,33 @@ pub trait Oid4vciClient:
     /// OID4VCI profile.
     type Profile: Profile;
 
+    /// Whether an authorization response from this authorization server is
+    /// refused when it has no `iss` (RFC 9207).
+    ///
+    /// Defaults to `true`. Metadata that sets
+    /// `authorization_response_iss_parameter_supported` makes `iss` required
+    /// whatever this returns, and an `iss` that is present is always checked.
+    ///
+    /// The credential issuer chooses the authorization server, and `iss` is
+    /// what ties the response to that server rather than to another one (RFC
+    /// 9700 §4.4). Returning `false` gives up this mix-up protection for flows
+    /// with the given server, and nothing else in this library replaces it. Do
+    /// it only for servers you trust that don't send `iss`, by comparing
+    /// `issuer`, which discovery has checked (RFC 8414 §3.3); the other
+    /// metadata is the server's own claim.
+    ///
+    /// For those servers, use the other defense of RFC 9700 §4.4.2: give each
+    /// authorization server its own redirect URI, and before calling
+    /// [`WaitingForAuthorizationCode::proceed_with`], check that the response
+    /// arrived on the one given to this server. This library does not compare
+    /// the two.
+    fn require_authorization_response_iss(
+        &self,
+        _authorization_server_metadata: &Oid4vciAuthorizationServerMetadata,
+    ) -> bool {
+        true
+    }
+
     /// Configures the credentials requested for issuance in an Authorization
     /// Request.
     ///
@@ -506,12 +533,15 @@ fn select_authorization_server<'a>(
 
 /// Simple OID4VCI client.
 ///
-/// Uses the default methods implementations of [`Oid4vciClient`].
+/// Uses the default methods implementations of [`Oid4vciClient`], and requires
+/// `iss` in authorization responses except in flows with the servers given to
+/// [`Self::with_authorization_servers_without_iss`].
 pub struct SimpleOid4vciClient<S = NoSigner, P = StandardProfile> {
     client_id: ClientIdBuf,
     public_jwk: Option<JWK>,
     signer: S,
     client_attestation: Option<JwsBuf>,
+    authorization_servers_without_iss: Vec<UriBuf>,
     profile: PhantomData<P>,
 }
 
@@ -529,6 +559,7 @@ impl<P: Profile> SimpleOid4vciClient<NoSigner, P> {
             public_jwk: None,
             signer: NoSigner,
             client_attestation: None,
+            authorization_servers_without_iss: Vec::new(),
             profile: PhantomData,
         }
     }
@@ -541,6 +572,7 @@ impl<S, P> SimpleOid4vciClient<S, P> {
             public_jwk: self.public_jwk,
             signer,
             client_attestation: self.client_attestation,
+            authorization_servers_without_iss: self.authorization_servers_without_iss,
             profile: self.profile,
         }
     }
@@ -578,6 +610,25 @@ impl<S, P> SimpleOid4vciClient<S, P> {
     pub fn with_client_attestation(self, client_attestation: JwsBuf) -> Self {
         self.with_client_attestation_opt(Some(client_attestation))
     }
+
+    /// Accepts an authorization response without `iss` (RFC 9207) in flows with
+    /// the given authorization servers. Flows with any other server require it.
+    ///
+    /// `issuers` are the `issuer` identifiers of authorization servers (not of
+    /// credential issuers), compared as exact strings. See
+    /// [`Oid4vciClient::require_authorization_response_iss`] for what this
+    /// gives up and what to do instead.
+    pub fn with_authorization_servers_without_iss(self, issuers: Vec<UriBuf>) -> Self {
+        Self {
+            authorization_servers_without_iss: issuers,
+            ..self
+        }
+    }
+
+    /// See [`Self::with_authorization_servers_without_iss`].
+    pub fn set_authorization_servers_without_iss(&mut self, issuers: Vec<UriBuf>) {
+        self.authorization_servers_without_iss = issuers;
+    }
 }
 
 impl<S: Clone, P> Clone for SimpleOid4vciClient<S, P> {
@@ -587,6 +638,7 @@ impl<S: Clone, P> Clone for SimpleOid4vciClient<S, P> {
             public_jwk: self.public_jwk.clone(),
             signer: self.signer.clone(),
             client_attestation: self.client_attestation.clone(),
+            authorization_servers_without_iss: self.authorization_servers_without_iss.clone(),
             profile: PhantomData,
         }
     }
@@ -609,6 +661,16 @@ where
     P: Clone + Profile,
 {
     type Profile = P;
+
+    fn require_authorization_response_iss(
+        &self,
+        authorization_server_metadata: &Oid4vciAuthorizationServerMetadata,
+    ) -> bool {
+        !self
+            .authorization_servers_without_iss
+            .iter()
+            .any(|issuer| issuer.as_str() == authorization_server_metadata.issuer.as_str())
+    }
 }
 
 impl<S, P> OAuth2DpopClient for SimpleOid4vciClient<S, P>
