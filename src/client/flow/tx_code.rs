@@ -5,7 +5,9 @@ use crate::{
         oauth2::{client_attestation::AddClientAttestation, dpop::AddDpop},
         server::Oid4vciAuthorizationServerMetadata,
     },
-    client::{ClientError, CredentialToken, Oid4vciClient, ResolvedCredentialOffer},
+    client::{
+        anonymous_if_allowed, ClientError, CredentialToken, Oid4vciClient, ResolvedCredentialOffer,
+    },
     offer::TxCodeDefinition,
 };
 
@@ -57,6 +59,9 @@ impl<C: Oid4vciClient> TxCodeRequired<C> {
 
         let response = token_endpoint
             .exchange_pre_authorized_code(self.pre_authorized_code, Some(tx_code))
+            .map(|request| {
+                anonymous_if_allowed(&self.client, &self.authorization_server_metadata, request)
+            })
             .with_client_attestation_with(&self.authorization_server_metadata, jti.clone())
             .with_dpop_with(None, None, jti)
             .send(http_client)

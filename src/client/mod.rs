@@ -5,6 +5,7 @@ use open_auth2::{
     client::OAuth2Client,
     endpoints::token::{TokenEndpoint, TokenResponse},
     ext::rar::AddAuthorizationDetails,
+    grant::pre_authorized_code::PreAuthorizedCodeTokenRequest,
     transport::HttpClient,
     util::Discoverable,
     AddAccessToken, ClientId, ClientIdBuf, ScopeBuf,
@@ -39,6 +40,9 @@ mod error;
 mod flow;
 mod offer;
 mod token;
+
+#[cfg(test)]
+mod tests;
 
 pub use error::*;
 pub use flow::*;
@@ -257,6 +261,9 @@ pub trait Oid4vciClient:
 
                         let response = token_endpoint
                             .exchange_pre_authorized_code(grant.pre_authorized_code.clone(), None)
+                            .map(|request| {
+                                anonymous_if_allowed(self, &authorization_server_metadata, request)
+                            })
                             .with_authorization_details(&authorization_details)
                             .with_client_attestation_with(
                                 &authorization_server_metadata,
@@ -507,6 +514,26 @@ impl<P: Profile> Default for CredentialRequestConfiguration<P> {
             authorization_details: Vec::new(),
             scope: None,
         }
+    }
+}
+
+/// Leaves `client_id` out of a Pre-Authorized Code token request when the
+/// authorization server accepts it without one
+/// (`pre-authorized_grant_anonymous_access_supported`), unless the client
+/// authenticates with a Client Attestation, whose subject is the `client_id`.
+pub(crate) fn anonymous_if_allowed(
+    client: &impl AttestedOAuth2Client,
+    authorization_server_metadata: &Oid4vciAuthorizationServerMetadata,
+    request: PreAuthorizedCodeTokenRequest,
+) -> PreAuthorizedCodeTokenRequest {
+    if authorization_server_metadata
+        .extra
+        .pre_authorized_grant_anonymous_access_supported
+        && client.attestation().is_none()
+    {
+        request.anonymous()
+    } else {
+        request
     }
 }
 
