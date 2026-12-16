@@ -10,7 +10,7 @@ use open_auth2::{
 use ssi::{claims::jws::JwsSigner, crypto::hashes::sha256::sha256, JWK};
 
 use crate::authorization::oauth2::dpop::{
-    server::DpopResponse, DpopErrorResponse, DpopSigner, DPOP_NONCE,
+    server::DpopResponse, DpopErrorResponse, DpopSigner, DPOP_NONCE, USE_DPOP_NONCE,
 };
 
 use super::{DpopProof, DpopRequest};
@@ -198,23 +198,21 @@ where
         client: &E,
         response: http::Response<Vec<u8>>,
     ) -> Result<http::Response<Self::ResponsePayload>, OAuth2ClientError> {
-        match response.status() {
-            http::StatusCode::UNAUTHORIZED => Ok(response.map(|_| {
-                DpopResponse::RequireDpop(DpopErrorResponse {
-                    error_description: None,
-                })
-            })),
+        // A nonce challenge is a 400 `use_dpop_nonce` error from an
+        // authorization server (RFC 9449 §8), or a 401 with a `DPoP`
+        // `use_dpop_nonce` challenge from a resource server (§9). Any other
+        // response, these statuses included, is the inner request's.
+        let challenge = match response.status() {
             http::StatusCode::BAD_REQUEST => {
-                if let Ok(r) = serde_json::from_slice::<DpopErrorResponse>(response.body()) {
-                    Ok(response.map(|_| DpopResponse::RequireDpop(r)))
-                } else {
-                    Ok(self
-                        .value
-                        .decode_response(client, response)?
-                        .map(DpopResponse::Ok))
-                }
+                serde_json::from_slice::<DpopErrorResponse>(response.body()).ok()
             }
-            _ => Ok(self
+            http::StatusCode::UNAUTHORIZED => dpop_nonce_challenge(response.headers()),
+            _ => None,
+        };
+
+        match challenge {
+            Some(challenge) => Ok(response.map(|_| DpopResponse::RequireDpop(challenge))),
+            None => Ok(self
                 .value
                 .decode_response(client, response)?
                 .map(DpopResponse::Ok)),
@@ -281,6 +279,173 @@ where
                     )
                     .await
             }
+        }
+    }
+}
+
+/// Finds a `DPoP` challenge with `error="use_dpop_nonce"` in the
+/// `WWW-Authenticate` headers (RFC 9449 §9).
+fn dpop_nonce_challenge(headers: &http::HeaderMap) -> Option<DpopErrorResponse> {
+    headers
+        .get_all(header::WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(parse_challenges)
+        .find_map(|(scheme, params)| {
+            let param = |name: &str| {
+                params
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            };
+            (scheme.eq_ignore_ascii_case("DPoP")
+                && param("error").is_some_and(|e| e == USE_DPOP_NONCE))
+            .then(|| DpopErrorResponse {
+                error_description: param("error_description").cloned(),
+            })
+        })
+}
+
+type Challenge = (String, Vec<(String, String)>);
+
+/// Parses a `WWW-Authenticate` value into its challenges: the scheme, and the
+/// auth-params (RFC 9110 §11.6.1).
+///
+/// A token68 is read as a parameter, or as a scheme when it has no `=`; both
+/// are harmless here, since only the `DPoP` challenge's parameters are read.
+fn parse_challenges(value: &str) -> Vec<Challenge> {
+    let mut chars = value.chars().peekable();
+    let mut challenges: Vec<Challenge> = Vec::new();
+
+    let is_delimiter = |c: char| c == ',' || c == '=' || c.is_ascii_whitespace();
+
+    loop {
+        while chars
+            .next_if(|&c| c == ',' || c.is_ascii_whitespace())
+            .is_some()
+        {}
+
+        let mut token = String::new();
+        while let Some(c) = chars.next_if(|&c| !is_delimiter(c)) {
+            token.push(c);
+        }
+
+        while chars.next_if(|c| c.is_ascii_whitespace()).is_some() {}
+
+        if chars.next_if_eq(&'=').is_some() {
+            while chars.next_if(|c| c.is_ascii_whitespace()).is_some() {}
+
+            let mut param_value = String::new();
+            if chars.next_if_eq(&'"').is_some() {
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => param_value.extend(chars.next()),
+                        c => param_value.push(c),
+                    }
+                }
+            } else {
+                while let Some(c) = chars.next_if(|&c| c != ',' && !c.is_ascii_whitespace()) {
+                    param_value.push(c);
+                }
+            }
+
+            if let Some((_, params)) = challenges.last_mut() {
+                params.push((token, param_value));
+            }
+        } else if !token.is_empty() {
+            challenges.push((token, Vec::new()));
+        } else if chars.next().is_none() {
+            break;
+        }
+    }
+
+    challenges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn challenges(value: &str) -> Vec<Challenge> {
+        parse_challenges(value)
+    }
+
+    fn owned(scheme: &str, params: &[(&str, &str)]) -> Challenge {
+        (
+            scheme.to_owned(),
+            params
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn parse_www_authenticate() {
+        // RFC 9449 §9, Figure 20.
+        assert_eq!(
+            challenges(
+                r#"DPoP error="use_dpop_nonce", error_description="Resource server requires nonce in DPoP proof""#
+            ),
+            [owned(
+                "DPoP",
+                &[
+                    ("error", "use_dpop_nonce"),
+                    (
+                        "error_description",
+                        "Resource server requires nonce in DPoP proof"
+                    )
+                ]
+            )]
+        );
+
+        assert_eq!(
+            challenges(r#"Bearer realm="a\"b", DPoP algs="ES256 PS256" , error=use_dpop_nonce"#),
+            [
+                owned("Bearer", &[("realm", "a\"b")]),
+                owned(
+                    "DPoP",
+                    &[("algs", "ES256 PS256"), ("error", "use_dpop_nonce")]
+                )
+            ]
+        );
+
+        assert_eq!(
+            challenges("Basic, DPoP"),
+            [owned("Basic", &[]), owned("DPoP", &[])]
+        );
+        assert_eq!(challenges(""), []);
+        assert_eq!(challenges(r#"=", ,"#), []);
+    }
+
+    #[test]
+    fn find_dpop_nonce_challenge() {
+        let headers = |values: &[&str]| {
+            let mut headers = http::HeaderMap::new();
+            for value in values {
+                headers.append(header::WWW_AUTHENTICATE, value.parse().unwrap());
+            }
+            headers
+        };
+
+        assert_eq!(
+            dpop_nonce_challenge(&headers(&[
+                r#"Bearer realm="x""#,
+                r#"dpop ERROR="use_dpop_nonce", error_description="nonce""#
+            ])),
+            Some(DpopErrorResponse {
+                error_description: Some("nonce".to_owned())
+            })
+        );
+
+        for values in [
+            &[][..],
+            &[r#"DPoP error="invalid_token""#],
+            &[r#"Bearer error="use_dpop_nonce""#],
+            &[r#"Bearer realm="DPoP error=use_dpop_nonce""#],
+        ] {
+            assert_eq!(dpop_nonce_challenge(&headers(values)), None, "{values:?}");
         }
     }
 }
